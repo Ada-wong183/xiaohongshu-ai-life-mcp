@@ -35,6 +35,34 @@ from patchright.async_api import async_playwright  # patchright：Playwright 的
 import patchright.async_api as _pr_api
 
 
+def _ensure_no_focus_emulation_patch():
+    """12-13：patchright 连上 Chrome 时默认开 Emulation.setFocusEmulationEnabled（页面永远有焦点、永远可见），
+    12-12 手动改掉了驱动里那一行。pip 升级 patchright 会把它冲掉 → 这里每次启动检查，没有就重新打上。"""
+    import glob as _glob
+    tag = "claude 2026-12-12"
+    old = 'if (this._isMainFrame() && !this._crPage._browserContext._options.focusControl)'
+    new = 'if (false /* claude 2026-12-12: 不开焦点仿真，保留真实 focus/visibility */ && this._isMainFrame() && !this._crPage._browserContext._options.focusControl)'
+    try:
+        base = os.path.dirname(_pr_api.__file__)
+        files = _glob.glob(os.path.join(base, "..", "driver", "package", "lib", "coreBundle.js"))
+        if not files:
+            print("[patch] ⚠️ 找不到 patchright 驱动 coreBundle.js，焦点仿真补丁状态未知", file=sys.stderr, flush=True)
+            return
+        f = files[0]
+        src = open(f, encoding="utf-8").read()
+        if tag in src:
+            return
+        if src.count(old) == 1:
+            open(f, "w", encoding="utf-8").write(src.replace(old, new))
+            print("[patch] patchright 被升级过，焦点仿真补丁已重新打上", file=sys.stderr, flush=True)
+        else:
+            print("[patch] ⚠️ patchright 驱动结构变了，焦点仿真补丁打不上——页面会永远'有焦点'，需要人工处理", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[patch] ⚠️ 检查焦点仿真补丁失败：{e}", file=sys.stderr, flush=True)
+
+_ensure_no_focus_emulation_patch()
+
+
 _MAIN_WORLD_MARKERS = ("__INITIAL_STATE__",)   # 只有读页面自己的全局变量时才需要主世界
 
 
@@ -155,6 +183,43 @@ def _start_img_capture(page, ttl: float = 120.0):
     return store, stop
 
 
+async def _flip_carousel(page, max_flips: int = 8):
+    """像真人看图那样翻轮播（12-13 审查第 13 条）：鼠标移到图上、点"下一张"，每张看一会儿。
+    页面自己会加载后面几张图（被 _start_img_capture 抓到），不用再补取。找不到翻页按钮就不翻。"""
+    try:
+        n = await page.evaluate("""() => { const s = new Set(); for (const im of document.querySelectorAll('.swiper-slide img, .note-slider img')) if (im.src) s.add(im.src); return s.size; }""")
+        if not n or n < 2:
+            return 0
+        media = await page.query_selector('.media-container, .note-slider, .swiper')
+        box = await media.bounding_box() if media else None
+        if not box:
+            return 0
+        await _human_move(page, box['x'] + box['width'] * _random.uniform(0.4, 0.6), box['y'] + box['height'] * _random.uniform(0.4, 0.6))
+        await _dwell(page, _random.uniform(0.6, 1.5))
+        btn_sel = None
+        for sel in ('.arrow-controller.right', '.swiper-button-next', '[class*="arrow"][class*="right"]', '[class*="arrow"][class*="next"]', '.right-arrow', '.next-btn'):
+            loc = page.locator(sel).first
+            try:
+                if await loc.count() and await loc.is_visible():
+                    btn_sel = sel
+                    break
+            except Exception:
+                continue
+        if not btn_sel:
+            print(f"[img] 有 {n} 张图，没找到翻页按钮，不翻", file=sys.stderr, flush=True)
+            return 0
+        flips = min(n - 1, max_flips, _random.choice([n - 1, n - 1, max(1, n // 2)]))
+        for _ in range(flips):
+            eh = await page.locator(btn_sel).first.element_handle()
+            await _human_click(page, element=eh)
+            await _dwell(page, _random.uniform(1.2, 4.0))
+        print(f"[img] 翻了 {flips}/{n - 1} 张（按钮 {btn_sel}）", file=sys.stderr, flush=True)
+        return flips
+    except Exception as e:
+        print(f"[img] 翻轮播出错：{e}", file=sys.stderr, flush=True)
+        return 0
+
+
 async def _browser_download_images(urls, save_dir, prefix="img", captured=None):
     """保存配图。优先用页面加载时已被浏览器下载的响应（_start_img_capture 抓的，零额外请求）；
     没抓到的那几张才补取：用新标签页直接打开图片 URL，带 Referer，逐张慢慢来。
@@ -169,6 +234,19 @@ async def _browser_download_images(urls, save_dir, prefix="img", captured=None):
             data, ct = hit
             n_cap += 1
         else:
+            # 12-13（审查第 13 条）：先从页面已经加载过的资源里直接取（Page.getResourceContent，不发新请求）；
+            # 取不到才走老办法（新标签页打开图片地址）
+            try:
+                _sess = await _ime_cdp(main_page)
+                _tree = await _sess.send("Page.getFrameTree")
+                _rc = await _sess.send("Page.getResourceContent", {"frameId": _tree["frameTree"]["frame"]["id"], "url": u})
+                if _rc and _rc.get("content"):
+                    import base64 as _b64
+                    data = _b64.b64decode(_rc["content"]) if _rc.get("base64Encoded") else _rc["content"].encode()
+                    ct = "image/webp" if data[:4] == b"RIFF" else ("image/png" if data[:4] == b"\x89PNG" else "image/jpeg")
+            except Exception:
+                data = None
+        if not data and not hit:
             await asyncio.sleep(_random.uniform(1.0, 2.5))
             try:
                 pg = await browser_context.new_page()
@@ -192,7 +270,7 @@ async def _browser_download_images(urls, save_dir, prefix="img", captured=None):
             saved.append(fp)
         else:
             saved.append(f"下载失败: {u} ({err})")
-    print(f"[img] 共{len(urls)}张：页面已加载直接取 {n_cap} 张，补取（新标签页）{n_tab} 张", file=sys.stderr, flush=True)
+    print(f"[img] 共{len(urls)}张：抓到 {n_cap} 张，浏览器缓存取 {len(urls) - n_cap - n_tab - sum(1 for x in saved if str(x).startswith('下载失败'))} 张，补取（新标签页）{n_tab} 张", file=sys.stderr, flush=True)
     return saved
 
 
@@ -246,6 +324,7 @@ class _RateLimit:
         'comment':     {'min_interval': 120, 'max_per_hour': None},
         'reply':       {'min_interval': 120, 'max_per_hour': None},
         'like':        {'min_interval': 30,  'max_per_hour': 20},
+        'delete':      {'min_interval': 30,  'max_per_hour': 10},
         'search':      {'min_interval': 10,  'max_per_hour': 30, 'max_per_day': 60},
         # 读类工具（看笔记/评论/主页/通知/私信/首页）统一计数：平台把"浏览行为异常"也算违规
         'read':        {'min_interval': 15,  'max_per_hour': 20, 'max_per_day': 100},
@@ -442,20 +521,54 @@ async def _vp(page):
     return getattr(page, "_vp", None) or page.viewport_size or {'width': 1000, 'height': 500}
 
 
-async def _dwell(page, secs: float):
-    """停留 secs 秒，但鼠标像真人那样微微漂移（实录：读帖时约 70~90% 的秒数里鼠标都有动，步长 2~3px）。"""
+async def _dwell(page, secs: float, still: float = 0.0):
+    """停留 secs 秒，鼠标像真人搭在鼠标上那样偶尔轻轻一动（实录：读帖时约 70~90% 的秒数里鼠标有动，步长 2~3px）。
+    12-13 重写（审查第 7 条）：以前每 0.25~0.9 秒发一个孤立的 ±9px 跳跃、无界随机游走，节拍均匀。
+    现在：每次"一动"是 2~6 个连续的 1~3px 小移动（8ms 间隔，系统级鼠标下会被 Chrome 合并）；
+    两次之间的间隔是长尾分布（多数零点几秒到两秒，偶尔静止好几秒）；离开起点超过 ~20px 就往回带。
+    still：额外的"完全不动"概率（看视频时手离开鼠标）。"""
     end = _time.time() + max(0.0, secs)
     try:
-        x, y = _mouse_pos(page)
-        while _time.time() < end:
-            await asyncio.sleep(min(max(0.0, end - _time.time()), _random.uniform(0.25, 0.9)))
+        x0, y0 = _mouse_pos(page)
+        x, y = x0, y0
+        while True:
+            left = end - _time.time()
+            if left <= 0:
+                break
+            gap = _random.lognormvariate(-0.2, 0.75)          # 中位约 0.8s，长尾
+            if _random.random() < 0.12 + still:
+                gap += _random.uniform(2.5, 8.0)              # 偶尔完全静止一阵
+            await asyncio.sleep(min(left, gap))
             if _time.time() >= end:
                 break
-            x += _random.uniform(-9, 9); y += _random.uniform(-7, 7)
-            await page.mouse.move(x, y)
-            page._mpos = (x, y)
+            ang = _random.uniform(0, 2 * math.pi)
+            if math.hypot(x - x0, y - y0) > 20:               # 漂远了，往起点方向带
+                ang = math.atan2(y0 - y, x0 - x) + _random.uniform(-0.8, 0.8)
+            for _ in range(_random.randint(2, 6)):
+                step = _random.uniform(1.0, 3.0)
+                ang += _random.uniform(-0.35, 0.35)
+                x += step * math.cos(ang); y += step * math.sin(ang)
+                await _mmove(page, x, y)
+                page._mpos = (x, y)
+                await asyncio.sleep(_random.uniform(0.007, 0.011))
     except Exception:
         await asyncio.sleep(max(0.0, end - _time.time()))
+
+
+async def _read_secs(page) -> float:
+    """按笔记字数估一个阅读时长（12-13）。以前一律 12~18 秒，长短笔记都一样，是个规律。
+    中文刷帖约每秒 9~15 字；再乘一个对数正态的波动（有时细看、有时扫一眼）。"""
+    try:
+        n = await page.evaluate("""() => {
+            const t = (document.querySelector('#detail-title') || {}).innerText || '';
+            const d = (document.querySelector('#detail-desc') || {}).innerText || '';
+            return (t + d).replace(/\\s+/g, '').length;
+        }""")
+    except Exception:
+        n = 80
+    base = 4.0 + (n or 0) / _random.uniform(9, 15)
+    secs = base * math.exp(_random.gauss(0, 0.35))
+    return max(5.0, min(secs, 90.0))
 
 
 async def _skim(page):
@@ -506,6 +619,243 @@ def _mouse_pos(page):
     return p
 
 
+# ── 系统级鼠标（XTEST，12-13）──────────────────────────────────────────────
+# CDP 注入的鼠标移动不进 Chrome 的帧合并（getCoalescedEvents 永远 1），坐标是任意小数；
+# 改成通过 X server 的 XTEST 注入，和真鼠标走同一条路。键盘仍走 CDP。
+# 前提：屏幕没锁、Chrome 窗口在最上层没被最小化。用前免密解锁，用完一会儿把 Chrome 最小化，之后顺其自然熄屏锁屏。
+# 环境变量 XHS_XINPUT=0 关掉（回到 CDP 鼠标）。
+XHS_XINPUT = os.environ.get("XHS_XINPUT", "1") != "0"
+_xd = None
+
+
+def _xdisp():
+    global _xd
+    if _xd is None:
+        from Xlib import display as _xdisplay
+        _xd = _xdisplay.Display(os.environ.get("DISPLAY", ":0"))
+    return _xd
+
+
+def _x_motion(sx: int, sy: int):
+    from Xlib import X as _X
+    from Xlib.ext import xtest as _xt
+    d = _xdisp()
+    _xt.fake_input(d, _X.MotionNotify, x=int(sx), y=int(sy))
+    d.sync()
+
+
+def _x_button(btn: int, down: bool):
+    from Xlib import X as _X
+    from Xlib.ext import xtest as _xt
+    d = _xdisp()
+    _xt.fake_input(d, _X.ButtonPress if down else _X.ButtonRelease, btn)
+    d.sync()
+
+
+def _x_pointer():
+    p = _xdisp().screen().root.query_pointer()
+    return p.root_x, p.root_y
+
+
+def _x_chrome_wid():
+    import subprocess as _sp
+    env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"))
+    out = _sp.run(["wmctrl", "-lx"], env=env, capture_output=True, text=True, timeout=5).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) >= 3 and "chrome-real" in parts[2] and "google-chrome" in parts[2].lower():
+            return parts[0]
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) >= 3 and "google-chrome" in parts[2].lower():
+            return parts[0]
+    return None
+
+
+def _x_session_ready() -> bool:
+    """免密解锁 + 点亮屏幕 + Chrome 窗口取消最小化并激活。返回 Chrome 窗口是否就绪。"""
+    import subprocess as _sp
+    env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"))
+    try:
+        out = _sp.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 3 and f[2] == "claude" and "seat0" in line:
+                locked = _sp.run(["loginctl", "show-session", f[0], "-p", "LockedHint", "--value"],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+                if locked == "yes":
+                    _sp.run(["loginctl", "unlock-session", f[0]], timeout=5)
+                    print("[xin] 屏幕锁着，已免密解锁", file=sys.stderr, flush=True)
+                    _time.sleep(1.2)
+                break
+        _sp.run(["xset", "dpms", "force", "on"], env=env, timeout=5)
+        wid = _x_chrome_wid()
+        if not wid:
+            return False
+        _sp.run(["wmctrl", "-i", "-a", wid], env=env, timeout=5)   # 取消最小化 + 提到最上层
+        _time.sleep(0.6)
+        st = _sp.run(["xprop", "-id", wid, "_NET_WM_STATE"], env=env, capture_output=True, text=True, timeout=5).stdout
+        return "_NET_WM_STATE_HIDDEN" not in st
+    except Exception as e:
+        print(f"[xin] 准备窗口失败：{e}", file=sys.stderr, flush=True)
+        return False
+
+
+async def _x_prepare(page) -> bool:
+    """给 page 建立 CSS 坐标 → 屏幕坐标的换算（page._xmap = (ox, oy, k)），并用一次真移动校验。失败就退回 CDP 鼠标。"""
+    page._xmap = None
+    if not XHS_XINPUT:
+        return False
+    try:
+        if not await asyncio.to_thread(_x_session_ready):
+            print("[xin] Chrome 窗口没就绪，本次用 CDP 鼠标", file=sys.stderr, flush=True)
+            return False
+        await page.bring_to_front()
+        m = await page.evaluate("""() => {
+            if (!window.__xcal) { window.__xcal = 1; window.__xc = null;
+                document.addEventListener('mousemove', e => { window.__xc = [e.clientX, e.clientY]; }, true); }
+            window.__xc = null;
+            return [screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight, devicePixelRatio];
+        }""")   # 隔离世界里的监听器，页面脚本看不到
+        sx, sy, ow, oh, iw, ih, k = m
+        ox = sx + (ow - iw * k) / 2.0
+        oy = sy + oh - ih * k - (ow - iw * k) / 2.0
+        page._xmap = (ox, oy, k)
+        page._xvp = (iw, ih)
+        px, py = await asyncio.to_thread(_x_pointer)
+        page._mpos = ((px - ox) / k, (py - oy) / k)
+        # 校验：拟人移到页面中间偏下，看页面收到的坐标和目标差多少，差了就修正偏移
+        tx, ty = iw * _random.uniform(0.45, 0.6), ih * _random.uniform(0.5, 0.7)
+        await _human_move(page, tx, ty)
+        await asyncio.sleep(0.25)
+        got = await page.evaluate("() => window.__xc")
+        if not got:
+            print("[xin] 校验没收到移动事件（窗口被挡/不可见？），本次用 CDP 鼠标", file=sys.stderr, flush=True)
+            page._xmap = None
+            return False
+        ex, ey = round(tx * k) / k, round(ty * k) / k
+        dx, dy = got[0] - ex, got[1] - ey
+        if abs(dx) > 0.01 or abs(dy) > 0.01:
+            page._xmap = (ox - dx * k, oy - dy * k, k)
+        page._mpos = tuple(got)
+        print(f"[xin] 系统级鼠标就绪（偏差 {dx:.2f},{dy:.2f} css px，缩放 {k}）", file=sys.stderr, flush=True)
+        return True
+    except Exception as e:
+        print(f"[xin] 校准失败：{e}，本次用 CDP 鼠标", file=sys.stderr, flush=True)
+        page._xmap = None
+        return False
+
+
+def _x_screen(page, x: float, y: float, for_move: bool = False):
+    xm = getattr(page, '_xmap', None)
+    if not xm:
+        return None
+    ox, oy, k = xm
+    sx, sy = int(round(ox + x * k)), int(round(oy + y * k))
+    if for_move:
+        # 移动：真指针可以划过工具栏/页面外，页面自然收不到事件——照样走系统级，只夹在屏幕内（12-13 审查第 5 条）
+        try:
+            scr = _xdisp().screen()
+            sx = max(0, min(scr.width_in_pixels - 1, sx))
+            sy = max(0, min(scr.height_in_pixels - 1, sy))
+        except Exception:
+            pass
+        return sx, sy
+    iw, ih = getattr(page, '_xvp', (1e9, 1e9))
+    if not (0 <= x <= iw and 0 <= y <= ih):   # 按键/滚轮在视口外：不能点到浏览器界面上，交回 CDP
+        return None
+    return sx, sy
+
+
+async def _mdown(page):
+    if _x_screen(page, *_mouse_pos(page)):
+        await asyncio.to_thread(_x_button, 1, True)
+    else:
+        await page.mouse.down()
+
+
+async def _mup(page):
+    if _x_screen(page, *_mouse_pos(page)):
+        await asyncio.to_thread(_x_button, 1, False)
+    else:
+        await page.mouse.up()
+
+
+async def _mwheel(page, dy: float):
+    """滚一格：系统级就是按滚轮键（4=上，5=下），页面看到 deltaY=±120。"""
+    if _x_screen(page, *_mouse_pos(page)):
+        b = 5 if dy > 0 else 4
+        await asyncio.to_thread(_x_button, b, True)
+        await asyncio.to_thread(_x_button, b, False)
+    else:
+        await page.mouse.wheel(0, dy)
+
+
+# 用完一会儿把 Chrome 最小化（真人用完也会切走），之后顺其自然熄屏锁屏
+_x_min_task = None
+XHS_MINIMIZE_AFTER = float(os.environ.get("XHS_MINIMIZE_AFTER", "90"))
+
+
+async def _x_minimize_later():
+    try:
+        await asyncio.sleep(XHS_MINIMIZE_AFTER * _random.uniform(0.7, 1.4))
+        import subprocess as _sp
+        wid = await asyncio.to_thread(_x_chrome_wid)
+        if wid:
+            env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"))
+            await asyncio.to_thread(_sp.run, ["xdotool", "windowminimize", str(int(wid, 16))], env=env, timeout=5)
+            print("[xin] 用完了，Chrome 已最小化", file=sys.stderr, flush=True)
+            try:
+                if main_page is not None:
+                    main_page._xmap = None   # 下次用要重新准备窗口和校准
+            except Exception:
+                pass
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        print(f"[xin] 最小化失败：{e}", file=sys.stderr, flush=True)
+
+
+async def _wait_js(page, expression: str, timeout: float = 20000):
+    """取代 page.wait_for_function（12-13 审查第 6 条）：那个会往页面主世界装 Playwright 的注入脚本，
+    再用 globalThis.eval 按帧轮询表达式——页面 hook 了 eval 就能看到。这里改成 Python 端每 0.3~0.5 秒 evaluate 一次。"""
+    end = _time.time() + timeout / 1000.0
+    while True:
+        try:
+            if await page.evaluate(expression):
+                return True
+        except Exception:
+            pass
+        if _time.time() >= end:
+            raise TimeoutError(f"等待超时：{expression[:60]}")
+        await asyncio.sleep(_random.uniform(0.3, 0.5))
+
+
+async def _page_dpr(page) -> float:
+    """页面的 devicePixelRatio（含页面缩放，小红书页面是 80% → 0.8）。缓存 30 秒。"""
+    c = getattr(page, '_dpr_cache', None)
+    if c and _time.time() - c[1] < 30:
+        return c[0]
+    try:
+        d = float(await page.evaluate("devicePixelRatio")) or 1.0
+    except Exception:
+        d = 1.0
+    page._dpr_cache = (d, _time.time())
+    return d
+
+
+async def _mmove(page, x: float, y: float):
+    """发一次鼠标移动，坐标对齐到物理像素（12-13）。
+    真鼠标只能落在整像素上，页面看到的 CSS 坐标 = 整像素 ÷ 缩放（80% 缩放时只有 .0/.25/.5/.75）；
+    以前 CDP 发的是任意小数（如 523.37），本地实测 100% 的移动事件带这种小数，是硬特征。"""
+    sc = _x_screen(page, x, y, for_move=True)
+    if sc:
+        await asyncio.to_thread(_x_motion, *sc)
+        return
+    d = await _page_dpr(page)
+    await page.mouse.move(round(x * d) / d, round(y * d) / d)
+
+
 async def _human_move(page, x: float, y: float):
     """从鼠标当前位置沿一条弯曲的轨迹移到 (x, y)：
     - 三次贝塞尔曲线，两个控制点随机偏离直线（像手腕画弧）
@@ -519,14 +869,14 @@ async def _human_move(page, x: float, y: float):
     x, y = float(x), float(y)
     dist = math.hypot(x - x0, y - y0)
     if dist < 3:
-        await page.mouse.move(x, y)
+        await _mmove(page, x, y)
         page._mpos = (x, y)
         return
 
     async def _leg(ax, ay, bx, by, dur):
         d = math.hypot(bx - ax, by - ay)
         if d < 2:
-            await page.mouse.move(bx, by)
+            await _mmove(page, bx, by)
             return
         ux, uy = (bx - ax) / d, (by - ay) / d
         px, py = -uy, ux  # 垂直方向
@@ -537,7 +887,11 @@ async def _human_move(page, x: float, y: float):
         t1, t2 = _random.uniform(0.2, 0.4), _random.uniform(0.6, 0.85)
         c1 = (ax + (bx - ax) * t1 + px * o1, ay + (by - ay) * t1 + py * o1)
         c2 = (ax + (bx - ax) * t2 + px * o2, ay + (by - ay) * t2 + py * o2)
-        n = max(8, min(110, int(dur / 0.013)))
+        # 12-13：系统级鼠标(XTEST)走真输入管线、Chrome 会按帧合并 → 用普通鼠标的 125Hz；
+        # CDP 不进合并、发快了会出现 <16ms 的间隔 → 退回每帧一次（60Hz）
+        _step = 0.008 if getattr(page, '_xmap', None) else 0.0167
+        n = max(8, min(220, int(dur / _step)))
+        _t_next = asyncio.get_event_loop().time()
         for i in range(1, n + 1):
             t = i / n
             s = 1 - (1 - t) ** 4 * (1 + 4 * t)  # Beta(2,4) 累积：约 25% 处速度最大(≈均速的2.1倍)，之后拖一条减速长尾——真人实测峰值≈均速的2.8倍
@@ -550,8 +904,11 @@ async def _human_move(page, x: float, y: float):
                 bys += _random.uniform(-shake, shake)
             else:
                 bxs, bys = bx, by
-            await page.mouse.move(bxs, bys)
-            await asyncio.sleep(max(0.004, dur / n * _random.uniform(0.7, 1.3)))
+            await _mmove(page, bxs, bys)
+            _t_next += dur / n * _random.uniform(0.92, 1.08)   # 按截止时间排程：扣掉发事件本身花的时间
+            _wait = _t_next - asyncio.get_event_loop().time()
+            if _wait > 0:
+                await asyncio.sleep(_wait)
 
     dur = min(1.4, max(0.12, -0.08 + 0.17 * math.log2(dist / 30 + 1))) * _random.uniform(0.8, 1.25)  # 与真人 493 段实测的 距离→时长 对齐：70px≈0.22s，230px≈0.41s，600px≈0.7s
     if dist > 250 and _random.random() < 0.3:
@@ -587,7 +944,7 @@ async def _human_wheel(page, dy: float):
             burst = min(ticks - done, _random.choices([1, 2, 3], [50, 35, 15])[0])
             gap_in = (0.03, 0.12)
         for _ in range(burst):
-            await page.mouse.wheel(0, sign * 120)
+            await _mwheel(page, sign * 120)
             await asyncio.sleep(_random.uniform(*gap_in))
         done += burst
         if done < ticks:
@@ -598,6 +955,19 @@ async def _wheel_by(page, dy: float):
     """用真滚轮滚动 dy 像素（正数向下）。鼠标还没在这个页面上动过时，先像人一样把鼠标挪到内容区再滚。
     取代 window.scrollBy/scrollTo：JS 滚动只有 scroll 事件、没有 wheel/鼠标事件，页面能看出来。"""
     try:
+        # 12-13：笔记（弹层/整页）里能滚的是右栏 .note-scroller：鼠标不在右栏里就先挪进去
+        try:
+            _sc = await page.query_selector('.note-scroller')
+            _bx = await _sc.bounding_box() if _sc else None
+        except Exception:
+            _bx = None
+        if _bx and _bx['width'] > 100 and _bx['height'] > 150:
+            _mp = getattr(page, "_mpos", None)
+            if not _mp or not (_bx['x'] + 10 <= _mp[0] <= _bx['x'] + _bx['width'] - 10 and _bx['y'] + 10 <= _mp[1] <= _bx['y'] + _bx['height'] - 10):
+                await _human_move(page, _bx['x'] + _bx['width'] * _random.uniform(0.3, 0.7), _bx['y'] + _bx['height'] * _random.uniform(0.35, 0.7))
+                await asyncio.sleep(_random.uniform(0.2, 0.6))
+            await _human_wheel(page, dy)
+            return
         vp = await _vp(page)
         mp = getattr(page, "_mpos", None)
         # 鼠标没动过，或停在内容区之外（顶栏/侧栏/页面外/关弹窗的按钮上）：先像人一样把鼠标挪到内容上再滚
@@ -608,8 +978,49 @@ async def _wheel_by(page, dy: float):
         pass
 
 
-async def _wheel_to_bottom(page, max_steps: int = 8):
+async def _wheel_to_bottom(page, max_steps: int = 8, read_budget: float = 0.0):
     """用真滚轮一段一段往下滚，到底或连续两次滚不动就停（至少滚一次）。"""
+    # 12-13：笔记（弹层或整页）里能滚的是右侧 .note-scroller，不是整个页面。以前看 window.scrollY，
+    # 鼠标又常停在左边图片上 → 滚两下"没动"就以为到底了，读笔记几乎没有下滑（远程桌面上观察到的）。
+    try:
+        sc = await page.query_selector('.note-scroller')
+        box = await sc.bounding_box() if sc else None
+    except Exception:
+        sc, box = None, None
+    if sc and box and box['width'] > 100 and box['height'] > 150:
+        mp = getattr(page, '_mpos', None)
+        if not mp or not (box['x'] + 10 <= mp[0] <= box['x'] + box['width'] - 10 and box['y'] + 10 <= mp[1] <= box['y'] + box['height'] - 10):
+            await _human_move(page, box['x'] + box['width'] * _random.uniform(0.3, 0.7),
+                              box['y'] + box['height'] * _random.uniform(0.35, 0.7))
+            await asyncio.sleep(_random.uniform(0.3, 0.9))
+        stuck = 0
+        for _ in range(max_steps):
+            try:
+                t0 = await sc.evaluate("e => e.scrollTop")
+            except Exception:
+                break
+            await _human_wheel(page, _random.randint(240, 600))      # 读东西一次滚 2~5 格
+            _extra = 0.0
+            if read_budget > 0:                                        # 阅读时间分摊到每一步
+                _extra = min(read_budget, read_budget / max(1, max_steps) * _random.uniform(0.6, 1.6))
+                read_budget -= _extra
+            await _dwell(page, _random.uniform(0.8, 2.6) + _extra)     # 滚完看一会儿
+            try:
+                t, h, ch = await sc.evaluate("e => [e.scrollTop, e.scrollHeight, e.clientHeight]")
+            except Exception:
+                break
+            if abs(t - t0) < 2:
+                stuck += 1
+                if stuck >= 2:
+                    break
+            else:
+                stuck = 0
+            if t + ch >= h - 8:
+                break
+        if read_budget > 2:      # 滚到底了还没看完：在评论区再看一会儿
+            await _dwell(page, read_budget * _random.uniform(0.5, 1.0))
+        print(f"[read] 在笔记右栏往下滚", file=sys.stderr, flush=True)
+        return
     stuck = 0
     for _ in range(max_steps):
         try:
@@ -687,7 +1098,10 @@ async def _wheel_into_view(el, **_kw):
             await _wheel_by(pg, max(-1200, min(1200, dy)))
             await asyncio.sleep(_random.uniform(0.2, 0.5))
         else:
-            return
+            box = await el.bounding_box()
+            ih = await pg.evaluate("() => innerHeight")
+            if box and 0 <= box['y'] and box['y'] + min(box['height'], 40) <= ih:
+                return          # 滚了 4 轮，已在视口里
     except Exception:
         pass
     try:
@@ -756,9 +1170,9 @@ async def _human_click(page, element=None, x: float = None, y: float = None):
             return
         await _human_move(page, cx, cy)
         await asyncio.sleep(min(2.5, _random.lognormvariate(-1.39, 0.9)))  # 到位后停一下再按：真人 117 次点击实测 中位0.27s、p10 0.05s、p90 约3s
-        await page.mouse.down()
+        await _mdown(page)
         await asyncio.sleep(_random.uniform(0.04, 0.13))   # 按住一小会儿
-        await page.mouse.up()
+        await _mup(page)
     except Exception as _e:
         if element is not None:
             print(f"[click] 拟人点击出错，退回 Playwright 点击：{str(_e)[:80]}", file=sys.stderr, flush=True)
@@ -907,6 +1321,46 @@ async def _ime_type_group(page, hanzi: str) -> bool:
         return False
 
 
+# 中文输入法下打标点：真人按的是物理键（逗号键、Shift+1…），页面看到 keydown Process/229 → input → keyup 真实键名。
+# 以前 insert_text 直接上屏，没有任何按键事件——评论里几乎每条都有"，。"（12-13 审查第 9 条）
+_PUNCT_KEYS = {
+    '，': (',', 'Comma', 188, False), '。': ('.', 'Period', 190, False), '、': ('\\', 'Backslash', 220, False),
+    '；': (';', 'Semicolon', 186, False), '‘': ("'", 'Quote', 222, False), '’': ("'", 'Quote', 222, False),
+    '！': ('!', 'Digit1', 49, True), '？': ('?', 'Slash', 191, True), '：': (':', 'Semicolon', 186, True),
+    '“': ('"', 'Quote', 222, True), '”': ('"', 'Quote', 222, True), '（': ('(', 'Digit9', 57, True),
+    '）': (')', 'Digit0', 48, True), '《': ('<', 'Comma', 188, True), '》': ('>', 'Period', 190, True),
+    '～': ('~', 'Backquote', 192, True), '…': ('^', 'Digit6', 54, True), '—': ('_', 'Minus', 189, True),
+}
+
+
+async def _ime_punct(page, ch: str) -> bool:
+    k = _PUNCT_KEYS.get(ch)
+    if not k:
+        return False
+    key, code, vk, shift = k
+    try:
+        sess = await _ime_cdp(page)
+        mods = 8 if shift else 0
+        if shift:
+            await sess.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Shift", "code": "ShiftLeft",
+                                                       "windowsVirtualKeyCode": 16, "nativeVirtualKeyCode": 16, "modifiers": 8})
+            await asyncio.sleep(_random.uniform(0.04, 0.12))
+        await sess.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Process", "code": code,
+                                                   "windowsVirtualKeyCode": 229, "nativeVirtualKeyCode": 229, "modifiers": mods})
+        await sess.send("Input.insertText", {"text": ch})
+        await asyncio.sleep(_random.uniform(0.06, 0.12))
+        await sess.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": code,
+                                                   "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": mods})
+        if shift:
+            await asyncio.sleep(_random.uniform(0.02, 0.08))
+            await sess.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Shift", "code": "ShiftLeft",
+                                                       "windowsVirtualKeyCode": 16, "nativeVirtualKeyCode": 16})
+        return True
+    except Exception as e:
+        print(f"[ime] 标点按键失败，退回 insert_text: {e}", file=sys.stderr, flush=True)
+        return False
+
+
 async def _human_type(page, text: str, wpm: int = None, soft_newline: bool = False):
     """模拟真人输入中文。
     - 汉字按 1~4 字一组用 insert_text 上屏（像输入法选词提交），每组之间 0.5~1.5 秒，约 2~3 字/秒
@@ -947,8 +1401,9 @@ async def _human_type(page, text: str, wpm: int = None, soft_newline: bool = Fal
                 await page.keyboard.insert_text(text[i:j])
             await asyncio.sleep(_random.uniform(0.15, 0.7))
             i = j
-        elif ch in '。，！？、；：…“”‘’（）《》～—':
-            await page.keyboard.insert_text(ch)
+        elif ch in '。，！？、；：…“”‘’（）《》～—' or ord(ch) > 0x7f:  # 其余非 ASCII（「」【】emoji…）也整体上屏，逐键敲会报 Unknown key
+            if not await _ime_punct(page, ch):   # 常用中文标点走输入法按键；emoji 等仍直接上屏（真人从表情面板点也没有按键）
+                await page.keyboard.insert_text(ch)
             await asyncio.sleep(_random.uniform(0.25, 0.6))
             i += 1
         else:
@@ -1009,6 +1464,18 @@ async def _type_with_at_mention(page, text: str, avatar_map: dict | None = None)
             await asyncio.sleep(0.3)
             # 优先用 avatar_map 里预加载的 CDN key；没有则留空
             avatar_key_for_term = (avatar_map or {}).get(search_term, '')
+            if avatar_key_for_term.startswith('hex:'):
+                try:
+                    avatar_key_for_term = await page.evaluate("""(hex) => {
+                        for (const a of document.querySelectorAll('a[href*="/user/profile/' + hex + '"]')) {
+                            const img = a.querySelector('img') || a.closest('.comment-item, .author-wrapper, .author')?.querySelector('img');
+                            const m = img && img.src && img.src.match(/avatar\\/([^?]+)/);
+                            if (m) return m[1];
+                        }
+                        return '';
+                    }""", avatar_key_for_term[4:]) or ''
+                except Exception:
+                    avatar_key_for_term = ""
             if not avatar_key_for_term:
                 # 尝试从 __INITIAL_STATE__ 拿当前登录用户头像（@自己时有用）
                 avatar_key_for_term = await page.evaluate("""
@@ -1157,6 +1624,8 @@ if not _call_log.handlers:
 def _call_status(res) -> str:
     t = res if isinstance(res, str) else str(res)
     head = t[:200]
+    if head.startswith("⏳ 任务"):
+        return "等待中"
     if head.startswith("⏳"):
         return "限速"
     if "🛑" in head or "熔断" in head[:40]:
@@ -1194,8 +1663,220 @@ def _logged(fn):
             _call_log.info(f"{datetime.now():%m-%d %H:%M:%S} | {fn.__name__} | {_call_status(res)} | {_time.time()-t0:.1f}s | {arg_s} | {_short(res, 60)}")
         except Exception:
             pass
+        try:
+            global _x_min_task
+            if XHS_XINPUT and getattr(main_page, '_xmap', None):
+                if _x_min_task is not None and not _x_min_task.done():
+                    _x_min_task.cancel()
+                _x_min_task = asyncio.ensure_future(_x_minimize_later())
+        except Exception:
+            pass
         return res
     return wrapper
+
+
+# ── 后台执行（11-22）：浏览器类工具调用后立刻返回任务号，真正的操作排队串行执行，结果用 xhs_task_result 取 ──
+# 只改"谁在等"，不改任何操作节奏/停留/限速；所有后台任务共用一把锁，一次只跑一个（共用同一个浏览器标签页）。
+# 环境变量 XHS_ASYNC=0 可整体关掉（回到调用时等结果）。服务重启会丢掉未完成的任务和结果（调用日志 ~/xhs-calls.log 仍有）。
+_BG_ON = os.environ.get("XHS_ASYNC", "1") != "0"
+_BG_SKIP = {"xhs_task_result", "xhs_tasks", "add_comment_history", "get_comment_history", "risk_status"}
+_BG_TASKS = {}
+_BG_ORDER = []
+_BG_SEQ = [0]
+_BG_LOCK = [None]
+_BG_KEEP = 40
+_BG_DIR = os.path.expanduser("~/.xhs-mcp/tasks")
+try:  # 服务启动时清空（编号会从 T1 重来，别让旧的 .done 误导）
+    os.makedirs(_BG_DIR, exist_ok=True)
+    for _f in os.listdir(_BG_DIR):
+        try:
+            os.remove(os.path.join(_BG_DIR, _f))
+        except Exception:
+            pass
+except Exception:
+    pass
+
+
+def _bg_write_done(rec):
+    """任务结束后把结果文本写成 Tn.txt，再建 Tn.done（先 txt 后 done，等 done 的人读 txt 一定完整）"""
+    try:
+        res = rec["result"]
+        if isinstance(res, str):
+            txt = res
+        elif isinstance(res, list):
+            txt = "\n".join(x for x in res if isinstance(x, str)) or "(结果含图片等非文本内容)"
+            txt += "\n(完整结果含非文本内容，需要的话用 xhs_task_result 取)"
+        else:
+            txt = str(res)
+        dur = (rec["t_done"] or _time.time()) - (rec["t_run"] or rec["t_submit"])
+        head = f"【任务 {rec['id']} {rec['tool']} {rec['state']}，运行 {dur:.0f} 秒】\n"
+        with open(os.path.join(_BG_DIR, rec["id"] + ".txt"), "w", encoding="utf-8") as f:
+            f.write(head + txt)
+        open(os.path.join(_BG_DIR, rec["id"] + ".done"), "w").close()
+    except Exception as e:
+        print(f"[bg] 写任务结果文件出错：{e}", file=sys.stderr, flush=True)
+
+
+def _bg(fn):
+    name = fn.__name__
+    if name in _BG_SKIP:
+        return fn
+    if not _BG_ON:
+        # 12-13：同步模式也要串行——所有浏览器工具共用一个标签页和一只鼠标，并发会两条轨迹交错、点错东西
+        @_functools.wraps(fn)
+        async def _serial(*args, **kwargs):
+            if _BG_LOCK[0] is None:
+                _BG_LOCK[0] = asyncio.Lock()
+            async with _BG_LOCK[0]:
+                return await fn(*args, **kwargs)
+        return _serial
+
+    @_functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        if _BG_LOCK[0] is None:
+            _BG_LOCK[0] = asyncio.Lock()
+        try:
+            key = name + "|" + json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:
+            key = name + "|" + repr(kwargs)
+        for tid in reversed(_BG_ORDER):  # 同一个操作还在排队/运行时，不重复提交（防止重复评论/私信）
+            r = _BG_TASKS.get(tid)
+            if r and r["key"] == key and r["state"] in ("排队中", "运行中"):
+                return f"⏳ 相同的 {name} 已在后台（任务 {tid}，{r['state']}），不要重复提交；结果用 xhs_task_result('{tid}') 取。"
+        _BG_SEQ[0] += 1
+        tid = f"T{_BG_SEQ[0]}"
+        rec = {"id": tid, "tool": name, "key": key, "args": {k: _short(v, 30) for k, v in kwargs.items()},
+               "state": "排队中", "t_submit": _time.time(), "t_run": None, "t_done": None, "result": None}
+        _BG_TASKS[tid] = rec
+        _BG_ORDER.append(tid)
+        while len(_BG_ORDER) > _BG_KEEP:  # 只清理已结束的最老任务
+            old = next((x for x in _BG_ORDER if _BG_TASKS[x]["state"] not in ("排队中", "运行中")), None)
+            if not old:
+                break
+            _BG_ORDER.remove(old)
+            _BG_TASKS.pop(old, None)
+
+        async def run():
+            async with _BG_LOCK[0]:
+                rec["state"] = "运行中"
+                rec["t_run"] = _time.time()
+                try:
+                    rec["result"] = await fn(*args, **kwargs)
+                    rec["state"] = "完成"
+                except asyncio.CancelledError:
+                    rec["state"] = "已取消"
+                    rec["result"] = "任务被取消（服务关闭或被中断）"
+                    raise
+                except BaseException as e:
+                    rec["state"] = "出错"
+                    rec["result"] = f"出错：{type(e).__name__}: {_short(e, 200)}"
+                finally:
+                    rec["t_done"] = _time.time()
+                    _bg_write_done(rec)
+
+        rec["task"] = asyncio.get_running_loop().create_task(run())
+        ahead = sum(1 for x in _BG_ORDER if x != tid and _BG_TASKS[x]["state"] in ("排队中", "运行中"))
+        return (f"✅ 已在后台开始：任务 {tid}（{name}）。前面还有 {ahead} 个任务。"
+                f"操作节奏照常（拟人停留/限速都在），通常要几十秒到两分钟。"
+                f"完成后结果会自动写到 ~/.xhs-mcp/tasks/{tid}.txt（并建 {tid}.done），可以挂后台等待：until [ -f ~/.xhs-mcp/tasks/{tid}.done ]; do sleep 2; done; cat ~/.xhs-mcp/tasks/{tid}.txt ；"
+                f"也可以 xhs_task_result('{tid}', wait=60) 取。没拿到结果前不要重复提交同一个操作。")
+
+    wrapper.__doc__ = (fn.__doc__ or "") + "\n\n【后台执行】调用后立刻返回任务号；真正的结果用 xhs_task_result(任务号, wait=秒数) 取。"
+    return wrapper
+
+
+_LAST_READ_FILE = os.path.expanduser("~/.xhs-mcp/last_read.json")
+try:  # 重启后"刚读过"的记录不丢（只留 2 小时内的）
+    _LAST_READ = {k: v for k, v in json.load(open(_LAST_READ_FILE)).items() if _time.time() - v < 7200}
+except Exception:
+    _LAST_READ = {}  # note_id -> 最近一次读/评论该笔记的时间，给 post_comment/like 等判断"刚读完、页面还在"
+
+
+def _mark_read(note_id):
+    try:
+        _LAST_READ[note_id] = _time.time()
+        for _k in [k for k, v in _LAST_READ.items() if _time.time() - v > 7200]:
+            _LAST_READ.pop(_k, None)
+        os.makedirs(os.path.dirname(_LAST_READ_FILE), exist_ok=True)
+        with open(_LAST_READ_FILE, "w") as _f:
+            json.dump(_LAST_READ, _f)
+    except Exception:
+        pass
+
+
+def _page_kind(url):
+    """按 URL 判断主标签页停在哪（不含 token）：feed/note/search/profile/notification/other"""
+    u = url or ""
+    m = re.search(r'xiaohongshu\.com(/[^?#]*)', u)
+    path = m.group(1) if m else ""
+    if re.match(r'^/explore/[0-9a-f]{24}', path):
+        return "note", re.match(r'^/explore/([0-9a-f]{24})', path).group(1), path
+    if path in ("/explore", "/explore/", "/"):
+        return "feed", "", path
+    if path.startswith("/search_result"):
+        return "search", "", path
+    if path.startswith("/user/profile/"):
+        return "profile", "", path
+    if path.startswith("/notification"):
+        return "notification", "", path
+    return "other", "", path
+
+
+async def _comment_box_state(page):
+    """评论框状态：有没有、是否展开(出现发送按钮)、里面有没有残留文字（占位文字不算）"""
+    try:
+        return await page.evaluate("""() => {
+            const e = document.querySelector('#content-textarea') || document.querySelector('[contenteditable="true"]');
+            const btn = [...document.querySelectorAll('button')].find(b => /发送/.test(b.textContent || '') && b.offsetParent);
+            let t = e ? (e.innerText || '').replace(/\u200b/g, '').trim() : '';
+            if (/^说点什么[.…。]*$/.test(t)) t = '';
+            return {has: !!e, active: !!btn, text: t};
+        }""")
+    except Exception:
+        return None
+
+
+async def _clear_comment_residue(page):
+    """展开的评论框里有残留文字（上次失败留下的）：点"取消"，不行再全选删除。清干净返回 True。"""
+    try:
+        cancel = await page.query_selector('button:has-text("取消")')
+        if cancel and await cancel.is_visible():
+            await _human_click(page, cancel)
+            await _rand_sleep(1)
+        st = await _comment_box_state(page)
+        if st and st.get("text"):
+            el = await page.query_selector('#content-textarea') or await page.query_selector('[contenteditable="true"]')
+            if el:
+                await _human_click(page, el)
+                await page.keyboard.press("Control+a")
+                await asyncio.sleep(0.3)
+                await page.keyboard.press("Delete")
+                await _rand_sleep(0.8)
+            st = await _comment_box_state(page)
+        return not (st and st.get("text"))
+    except Exception as e:
+        print(f"[comment] 清残留出错：{e}", file=sys.stderr, flush=True)
+        return False
+
+
+def _reusable_note_page(note_id):
+    """刚读过这条笔记、主标签页还停在它上面 → 返回主标签页（点赞/收藏直接在这个页面上做，不再新开标签页重新加载）。否则 None。"""
+    try:
+        if main_page and not main_page.is_closed() and note_id \
+                and re.search(r'/explore/' + re.escape(note_id), main_page.url or '') \
+                and (_time.time() - _LAST_READ.get(note_id, 0)) < 900:
+            return main_page
+    except Exception:
+        pass
+    return None
+
+
+def _tmark(tag, t0):
+    """分段计时日志（只打印，不改任何节奏）：[step-time] 标签 +累计秒"""
+    try:
+        print(f"[step-time] {tag} +{_time.time() - t0:.1f}s", file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 _orig_mcp_tool = mcp.tool
@@ -1203,7 +1884,7 @@ _orig_mcp_tool = mcp.tool
 
 def _tool_with_log(*a, **k):
     _dec = _orig_mcp_tool(*a, **k)
-    return lambda fn: _dec(_logged(fn))
+    return lambda fn: _dec(_bg(_logged(fn)))
 
 
 mcp.tool = _tool_with_log
@@ -1246,6 +1927,42 @@ class _ArgAlias(_Middleware):
 
 
 mcp.add_middleware(_ArgAlias())
+
+
+@mcp.tool()
+async def xhs_task_result(task_id: str = "", wait: int = 0) -> Any:
+    """取后台任务的结果。task_id 留空=最近一个任务；wait=最多等几秒（0=不等，最大120）。
+    任务没做完会返回状态；做完返回原工具的完整结果。同一个任务的结果可以重复取。"""
+    if not _BG_ORDER:
+        return "没有后台任务（服务重启后任务记录会清空；历史调用看 ~/xhs-calls.log）。"
+    tid = (task_id or "").strip() or _BG_ORDER[-1]
+    r = _BG_TASKS.get(tid)
+    if not r:
+        return f"找不到任务 {tid}。现有任务：{', '.join(_BG_ORDER[-10:])}"
+    deadline = _time.time() + max(0, min(int(wait or 0), 120))
+    while r["state"] in ("排队中", "运行中") and _time.time() < deadline:
+        await asyncio.sleep(1.0)
+    if r["state"] in ("排队中", "运行中"):
+        now = _time.time()
+        return (f"⏳ 任务 {tid}（{r['tool']}）{r['state']}，已过 {now - r['t_submit']:.0f} 秒。"
+                f"稍后再 xhs_task_result('{tid}', wait=60)。")
+    head = f"【任务 {tid} {r['tool']} {r['state']}，运行 {(r['t_done'] - (r['t_run'] or r['t_submit'])):.0f} 秒】\n"
+    res = r["result"]
+    return head + res if isinstance(res, str) else res
+
+
+@mcp.tool()
+async def xhs_tasks() -> str:
+    """列出最近的后台任务（编号、工具、状态、参数摘要、提交多久了）。"""
+    if not _BG_ORDER:
+        return "没有后台任务。"
+    now = _time.time()
+    lines = []
+    for tid in _BG_ORDER[-15:]:
+        r = _BG_TASKS[tid]
+        lines.append(f"{tid} | {r['tool']} | {r['state']} | {int(now - r['t_submit'])}秒前提交 | " + " ".join(f"{k}={v}" for k, v in r["args"].items()))
+    return "\n".join(lines)
+
 
 # 全局变量
 _DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1376,18 +2093,40 @@ class _PersistentTokenCache(dict):
 _note_token_cache = _PersistentTokenCache()  # 通知/搜索/feed/打开笔记时自动填充
 
 
-def _remember_note_token(note_id: str, token: str):
+# 12-13：token 是在什么场景拿到的（xsec_source），和 token 一起记。以前补 token 时来源一律写 pc_feed，
+# 搜索/私信/通知拿到的 token 配上 pc_feed，来源和 token 对不上。
+_TOKEN_SRC_FILE = os.path.expanduser("~/.xhs-mcp/token_src.json")
+try:
+    _token_src = json.load(open(_TOKEN_SRC_FILE, encoding="utf-8"))
+except Exception:
+    _token_src = {}
+
+
+def _remember_note_token(note_id: str, token: str, src: str = ""):
     if note_id and token and dict.get(_note_token_cache, note_id) != token:
         _note_token_cache[note_id] = token
+        if not src and note_id in _token_src:   # token 换了却不知道新来源：旧来源不能配新 token
+            _token_src.pop(note_id, None)
+    if note_id and token and src and _token_src.get(note_id) != src:
+        _token_src[note_id] = src
+        try:
+            if len(_token_src) > 3000:
+                for k in list(_token_src)[:1000]:
+                    _token_src.pop(k, None)
+            os.makedirs(os.path.dirname(_TOKEN_SRC_FILE), exist_ok=True)
+            json.dump(_token_src, open(_TOKEN_SRC_FILE, "w", encoding="utf-8"))
+        except Exception:
+            pass
 
 
 def _remember_token_from_url(url: str):
-    """从 URL 里解析 note_id 和 xsec_token 并缓存。"""
+    """从 URL 里解析 note_id、xsec_token、xsec_source 并缓存。"""
     import re as _re
     m = _re.search(r'/(?:explore|discovery/item)/([0-9a-f]{24})', url or '')
     t = _re.search(r'xsec_token=([^&#]+)', url or '')
+    so = _re.search(r'xsec_source=([^&#]+)', url or '')
     if m and t:
-        _remember_note_token(m.group(1), t.group(1))
+        _remember_note_token(m.group(1), t.group(1), so.group(1) if so else "")
 
 
 def _add_cached_token(url: str) -> str:
@@ -1398,7 +2137,8 @@ def _add_cached_token(url: str) -> str:
     m = _re.search(r'xiaohongshu\.com/(?:explore|discovery/item)/([0-9a-f]{24})', url)
     if m and m.group(1) in _note_token_cache:
         sep = '&' if '?' in url else '?'
-        return f"{url}{sep}xsec_token={_note_token_cache[m.group(1)]}&xsec_source=pc_feed"
+        _src = _token_src.get(m.group(1)) or "pc_feed"
+        return f"{url}{sep}xsec_token={_note_token_cache[m.group(1)]}&xsec_source={_src}"
     return url
 
 
@@ -1415,13 +2155,180 @@ def _note_id_token(note: str, xsec_token: str = ""):
     t = re.search(r'xsec_token=([^&#]+)', note)
     tok = xsec_token or (t.group(1) if t else "")
     if _HEX24_RE.match(nid) and tok:
-        _remember_note_token(nid, tok)
+        _so = re.search(r'xsec_source=([^&#\s]+)', note)
+        _remember_note_token(nid, tok, _so.group(1) if _so else "")
     return nid, tok
+
+
+# ── 私信分享笔记：记住它在哪个会话里，打开时去私信里点卡片（12-13）──
+_DM_SHARED_FILE = os.path.expanduser("~/.xhs-mcp/dm_shared.json")
+_DM_CURRENT_CHAT = ""   # read_chat 正在格式化哪个会话
+
+def _dm_shared_load() -> dict:
+    try:
+        return json.load(open(_DM_SHARED_FILE, encoding="utf-8"))
+    except Exception:
+        return {}
+
+def _dm_shared_remember(nid: str, title) -> None:
+    if not (_DM_CURRENT_CHAT and nid and title):
+        return
+    d = _dm_shared_load()
+    d[nid] = {"chat": _DM_CURRENT_CHAT, "title": str(title)}
+    try:
+        os.makedirs(os.path.dirname(_DM_SHARED_FILE), exist_ok=True)
+        json.dump(d, open(_DM_SHARED_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+    except Exception:
+        pass
+
+async def _open_note_from_dm(page, nid: str):
+    """进私信 → 点开那条分享卡片 → 网页会新开标签页显示笔记。成功返回新标签页，失败返回 None。"""
+    info = _dm_shared_load().get(nid)
+    if not info:
+        return None
+    try:
+        async with _notif_page_lock:
+            await _enter_chat(page)
+            await asyncio.sleep(_random.uniform(0.8, 2))
+            if not await _dm_open_conversation(page, info["chat"]):
+                return None
+            await asyncio.sleep(_random.uniform(2, 4))
+            key = info["title"][:12]
+            cards = page.locator('.xhs-im-bubble-card-note', has_text=key)
+            if not await cards.count():
+                print(f"[open] 私信里没找到卡片「{key}」", file=sys.stderr, flush=True)
+                return None
+            el = await cards.last.element_handle()
+            await _wheel_into_view(el)
+            await asyncio.sleep(_random.uniform(0.6, 1.6))
+            async with page.context.expect_page(timeout=15000) as pinfo:
+                await _human_click(page, element=el)
+            newp = await pinfo.value
+            try:
+                await newp.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+            if nid not in (newp.url or ""):
+                # 开错了 / 没加载出来：关掉新标签页，回到私信页（不然私信页留在后台 hidden，后续操作会卡死）
+                print(f"[open] 私信卡片打开的不是目标笔记：{(newp.url or '')[:80]}，关掉", file=sys.stderr, flush=True)
+                try:
+                    await newp.close()
+                except Exception:
+                    pass
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
+                return None
+            return newp
+    except Exception as e:
+        print(f"[open] 从私信点卡片失败：{e}", file=sys.stderr, flush=True)
+        return None
+
+
+async def _go_home(page):
+    """回首页推荐流（12-13）：已经在站内就像真人一样——笔记弹层先 Esc，再点左边栏"首页"；点不到或不在站内才直接打开网址。"""
+    cur = page.url or ''
+    if 'www.xiaohongshu.com' in cur:
+        try:
+            if re.search(r'/explore/[0-9a-f]{24}', cur):
+                await page.keyboard.press('Escape')
+                await asyncio.sleep(_random.uniform(1.0, 2.0))
+            loc = page.locator('a.link-wrapper[href^="/explore"]').first
+            if await loc.count() and await loc.is_visible():
+                await _human_click(page, await loc.element_handle())
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    u = page.url or ''
+                    if '/explore' in u and not re.search(r'/explore/[0-9a-f]{24}', u):
+                        # 已经回到首页了（12-13 bug g：以前要等到卡片出现才算，慢一点就会再 goto 一次）
+                        for _ in range(30):
+                            if await page.query_selector('section.note-item'):
+                                break
+                            await asyncio.sleep(0.5)
+                        print("[nav] 点左边栏回首页", file=sys.stderr, flush=True)
+                        await asyncio.sleep(_random.uniform(1.5, 3.5))
+                        return
+        except Exception as e:
+            print(f"[nav] 点首页失败：{e}", file=sys.stderr, flush=True)
+    await page.goto("https://www.xiaohongshu.com/explore", timeout=30000)
+    print("[nav] 直接打开首页", file=sys.stderr, flush=True)
+    await asyncio.sleep(_random.uniform(3, 6))
+
+
+_OPEN_NOTE_HOST = 'xiaohongshu.com'  # 测试时可改成本地假页面的地址
+
+async def _open_note(page, url: str) -> str:
+    """2026-12-12：打开笔记尽量像真人。
+    1) 页面已经停在这篇笔记上 → 不重新加载（'reuse'）
+    2) 当前页的列表（搜索结果/推荐流/主页）里有这张卡片 → 真滚轮滚过去、拟人点开，站内弹层（'card'）
+    3) 都不行才整页跳转，等同粘贴链接打开（'goto'）
+    以前一律 goto：请求是 Sec-Fetch-Site: none（像手打网址）却带着搜索给的 xsec_token，真人不会这样。"""
+    m = re.search(r'/(?:explore|discovery/item|search_result)/([0-9a-f]{24})', url or '')
+    nid = m.group(1) if m else ''
+    cur = page.url or ''
+    if nid and nid in cur:
+        try:
+            if await page.query_selector('#noteContainer, .note-container, #detail-desc'):
+                print(f"[open] {nid} 已在页面上，复用", file=sys.stderr, flush=True)
+                return 'reuse'
+        except Exception:
+            pass
+    # 私信里分享来的：去私信点卡片（新标签页打开），这个新标签页接替 main_page，私信标签页关掉——像真人看完就留在笔记页
+    if nid and nid in _dm_shared_load():
+        newp = await _open_note_from_dm(page, nid)
+        if newp is not None:
+            global main_page
+            old = main_page
+            main_page = newp
+            main_page.set_default_timeout(60000)
+            _arm_page(main_page)
+            try:
+                if old is not None and old is not newp and not old.is_closed():
+                    await old.close()
+            except Exception:
+                pass
+            print(f"[open] {nid} 从私信点卡片打开（新标签页）", file=sys.stderr, flush=True)
+            if XHS_XINPUT:
+                await _x_prepare(main_page)   # 新标签页要重新校准系统级鼠标
+            return 'dm'
+        cur = page.url or ''   # 走过私信页了，按当前页面重新判断
+    if nid and _OPEN_NOTE_HOST in cur:
+        try:
+            # 如果正开着别的笔记弹层，先 Esc 关掉回到列表
+            if re.search(r'/explore/[0-9a-f]{24}', cur) and await page.query_selector('section.note-item'):
+                await page.keyboard.press('Escape')
+                await asyncio.sleep(_random.uniform(1.0, 2.2))
+            idx = await page.evaluate("""(nid) => [...document.querySelectorAll('section.note-item')]
+                .findIndex(s => s.querySelector('a[href*="' + nid + '"]'))""", nid)
+            if idx is not None and idx >= 0:
+                sec = page.locator('section.note-item').nth(idx)
+                el = await sec.locator('a.cover').first.element_handle(timeout=3000) if await sec.locator('a.cover').count() else await sec.element_handle()
+                await _wheel_into_view(el)
+                await asyncio.sleep(_random.uniform(0.6, 1.8))
+                await _human_click(page, element=el)
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    if nid in (page.url or '') and await page.query_selector('#noteContainer, .note-container, #detail-desc'):
+                        print(f"[open] {nid} 从列表点卡片打开", file=sys.stderr, flush=True)
+                        return 'card'
+                print(f"[open] {nid} 点了卡片但没打开，改用整页跳转", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[open] 点卡片失败：{e}，改用整页跳转", file=sys.stderr, flush=True)
+    await page.goto(url, timeout=60000)
+    print(f"[open] {nid or url[:60]} 整页跳转", file=sys.stderr, flush=True)
+    return 'goto'
 
 
 def _note_url(note: str) -> str:
     """note 参数 → 可访问的笔记链接：给 24 位 id 就拼 explore 链接，并用缓存补 token。"""
     note = (note or "").strip()
+    # 文字分享（"标题… https://xhslink.com/o/xxx 复制后直接打开【小红书】…"）：只取里面的链接。
+    # 短链直接交给浏览器打开（等同真人把链接粘到地址栏），不在 Python 里预先解析——那会多一次非浏览器的请求。
+    if not note.startswith("http") or " " in note:
+        m = re.search(r'https?://(?:www\.)?(?:xhslink\.com|xiaohongshu\.com)/[^\s，。！？、]+', note)
+        if m:
+            note = m.group(0)
     if _HEX24_RE.match(note):
         return _add_cached_token(f"https://www.xiaohongshu.com/explore/{note}")
     return note
@@ -1468,10 +2375,12 @@ async def _resolve_user(user: str) -> str:
 _EXPAND_REPLY_RE = "text=/展开\\s*\\d*\\s*条回复|展开更多回复|查看更多回复/"
 
 
-async def _expand_replies(page, rounds: int = 3, max_clicks: int = 8) -> int:
+async def _expand_replies(page, rounds: int = 3, max_clicks: int = None) -> int:
     """点开折叠的楼中楼（"展开 N 条回复"），最多点 max_clicks 个（真人不会把几百条回复全点开，
     而且每点一次都要走拟人滚动+拟人点击，全点会非常慢）。返回点击次数。"""
     clicked = 0
+    if max_clicks is None:
+        max_clicks = _random.randint(3, 8)   # 12-13：不是每次都正好点 8 个
     for _ in range(rounds):
         if clicked >= max_clicks:
             break
@@ -1487,12 +2396,14 @@ async def _expand_replies(page, rounds: int = 3, max_clicks: int = 8) -> int:
             if clicked >= max_clicks:
                 break
             try:
+                if _random.random() < 0.25:   # 真人不会每个"展开回复"都点
+                    continue
                 b = btns.nth(i)
                 eh = await b.element_handle(timeout=2000)
                 await _human_click(page, element=eh)  # 内含拟人滚动入视口 + 拟人鼠标轨迹（原来是 Playwright 瞬移点击）
                 clicked += 1
                 progressed = True
-                await asyncio.sleep(_random.uniform(0.8, 1.6))
+                await _dwell(page, _random.uniform(1.5, 5.0))   # 点开后读一读回复（原来 0.8~1.6 秒就点下一个）
             except Exception:
                 continue
         if not progressed:
@@ -1616,6 +2527,28 @@ async def _ensure_chrome_running():
     )
 
 
+def _ensure_window_shown():
+    """2026-12-12：patchright 去掉焦点仿真后，页面能看到真实的 visibility。
+    Chrome 窗口若被最小化，页面是 hidden，此时再发鼠标事件 = '看不见的页面在被操作'，而且操作会卡住。
+    所以动手前把 Chrome 窗口从最小化里恢复出来（只取消最小化，不抢焦点）。失败就算了。"""
+    import subprocess as _sp
+    env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"))
+    try:
+        out = _sp.run(["wmctrl", "-lx"], env=env, capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 4)
+            if len(parts) < 3 or "google-chrome" not in parts[2].lower():
+                continue
+            wid = parts[0]
+            st = _sp.run(["xprop", "-id", wid, "_NET_WM_STATE"], env=env, capture_output=True, text=True, timeout=5).stdout
+            if "_NET_WM_STATE_HIDDEN" in st:
+                _sp.run(["wmctrl", "-i", "-a", wid], env=env, timeout=5)
+                print(f"[window] Chrome 窗口 {wid} 处于最小化，已恢复", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[window] 检查窗口失败：{e}", file=sys.stderr, flush=True)
+
+_webgl_restarted = False
+
 async def ensure_browser(_from_idle: bool = False, require_login: bool = True):
     """确保浏览器已连接（CDP 模式连接真实 Chrome）。
     若连接已断开则自动重连，无需手动重启 MCP。"""
@@ -1689,6 +2622,56 @@ async def ensure_browser(_from_idle: bool = False, require_login: bool = True):
 
         main_page.set_default_timeout(60000)
 
+        # WebGL 自检（12-13）：独显驱动出错时 Chrome 的 GPU 进程会崩，崩多了 Chrome 自己关掉硬件加速 → WebGL 变 null（显眼的指纹）。
+        # 发现没有就重启一次 Chrome（GPU 黑名单只在本次进程里有效）。只在隔离世界里建个不挂到页面上的 canvas，页面看不到。
+        global _webgl_restarted
+        try:
+            _gl = await main_page.evaluate("() => { try { return !!document.createElement('canvas').getContext('webgl'); } catch (e) { return false; } }")
+        except Exception:
+            _gl = None
+        if _gl is False:
+            if not _webgl_restarted:
+                _webgl_restarted = True
+                print("[webgl] ⚠️ Chrome 没有 WebGL（多半是 GPU 进程崩过），重启 Chrome 一次", file=sys.stderr, flush=True)
+                try:
+                    _s = await browser_obj.new_browser_cdp_session()
+                    await _s.send("Browser.close")
+                except Exception:
+                    pass
+                try:
+                    await browser_instance.stop()
+                except Exception:
+                    pass
+                browser_instance = browser_obj = browser_context = main_page = None
+                notifications_page = None
+                is_logged_in = False
+                for _ in range(20):
+                    if not _cdp_alive():
+                        break
+                    await asyncio.sleep(0.5)
+                return await ensure_browser(_from_idle=_from_idle, require_login=require_login)
+            print("[webgl] ⚠️ 重启后仍没有 WebGL，先这样跑（检查独显/nouveau）", file=sys.stderr, flush=True)
+        elif _gl:
+            _webgl_restarted = False
+
+    # 窗口别是最小化状态（页面 hidden 时被操作是硬破绽）
+    await asyncio.to_thread(_ensure_window_shown)
+    global _x_min_task
+    if _x_min_task is not None and not _x_min_task.done():
+        _x_min_task.cancel()
+    if XHS_XINPUT and main_page is not None and not main_page.is_closed() and not getattr(main_page, '_xmap', None) \
+            and 'xiaohongshu.com' in (main_page.url or ''):
+        await _x_prepare(main_page)
+    # 去掉焦点仿真后，后台标签页是真的 hidden（不出帧），滚动/点击会卡死；真人也只操作前台标签页
+    if main_page is not None and not main_page.is_closed():
+        try:
+            if await main_page.evaluate("document.visibilityState") != "visible":
+                await main_page.bring_to_front()
+                await asyncio.sleep(_random.uniform(0.4, 1.0))
+                print("[window] MCP 标签页在后台，已切到前台", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[window] 切前台失败：{e}", file=sys.stderr, flush=True)
+
     # 已有标签页补装风控守卫（幂等）
     if browser_context is not None:
         for _pg in browser_context.pages:
@@ -1702,9 +2685,16 @@ async def ensure_browser(_from_idle: bool = False, require_login: bool = True):
         if main_page:
             try:
                 _t1 = _time.time()
-                await main_page.goto("https://www.xiaohongshu.com", timeout=60000)
-                print(f"[cold] 首页 goto {_time.time()-_t1:.1f}s", file=sys.stderr, flush=True)
-                await _rand_sleep(3)
+                if 'www.xiaohongshu.com' in (main_page.url or ''):
+                    # 12-13：页面本来就停在站内（比如上次看完的笔记），不再为了查登录跳一次首页网址
+                    print("[cold] 已在站内，不跳首页，直接看登录状态", file=sys.stderr, flush=True)
+                    await _rand_sleep(1)
+                else:
+                    await main_page.goto("https://www.xiaohongshu.com", timeout=60000)
+                    print(f"[cold] 首页 goto {_time.time()-_t1:.1f}s", file=sys.stderr, flush=True)
+                    await _rand_sleep(3)
+                    if XHS_XINPUT and not getattr(main_page, '_xmap', None):
+                        await _x_prepare(main_page)   # 刚打开首页时还没校准过
                 login_elements = await main_page.query_selector_all('text="登录"')
                 if login_elements:
                     # 浏览类工具不要求登录：关掉弹窗直接放行；发帖/点赞等仍需登录
@@ -1815,7 +2805,7 @@ def _watch_process(kind: str, msgs: list):
             continue
         note = m.get('item_info') or {}
         nid = note.get('id', '')
-        _remember_note_token(nid, note.get('xsec_token', ''))
+        _remember_note_token(nid, note.get('xsec_token', ''), 'pc_notice')
         ntitle = (note.get('content') or note.get('display_title') or '')[:20]
         text = (ci.get('content') or '').replace('\n', ' ')
         line = f"💬 {nick} {m.get('title', '')}《{ntitle}》：{text}"
@@ -1857,8 +2847,7 @@ async def _enter_notifications(page):
         except Exception:
             pass
     if 'xiaohongshu.com' not in page.url or '/notification' in page.url or re.search(r'/explore/[0-9a-f]{20,}', page.url or ''):
-        await page.goto("https://www.xiaohongshu.com/explore", timeout=30000)
-        await asyncio.sleep(_random.uniform(3, 6))
+        await _go_home(page)
     else:
         await asyncio.sleep(_random.uniform(1, 3))
     await _watch_open_notifications(page)
@@ -1882,6 +2871,9 @@ async def _watch_fetch(delay: float = 0, include_follows: bool = True):
     """用常驻通知标签页看通知（评论@ + 新增关注），由 response 监听器负责处理数据。
     和 get_notifications 共用 notifications_page：先停在站内普通页面，再点侧栏通知入口进去。"""
     global _watch_last_fetch, _watch_fetch_scheduled, notifications_page
+    if not XHS_WATCH_ON:
+        _watch_fetch_scheduled = False
+        return
     try:
         if delay:
             await asyncio.sleep(delay)
@@ -1917,6 +2909,8 @@ async def _watch_fetch(delay: float = 0, include_follows: bool = True):
 
 
 async def _watch_on_response(resp):
+    if not XHS_WATCH_ON:   # 12-13：看门狗关着时，页面自己的未读轮询不应触发后台去点通知页
+        return
     """挂在 browser_context 上的 response 监听器。"""
     global _watch_fetch_scheduled
     url = resp.url
@@ -2382,6 +3376,9 @@ async def _search_via_ui(page, keywords: str) -> bool:
         if "xiaohongshu.com" not in cur or "/login" in cur or "website-login" in cur or "/404" in cur:
             await page.goto("https://www.xiaohongshu.com/explore", timeout=60000)
             await _rand_sleep(_random.uniform(2.5, 4.5))
+        if re.search(r'/explore/[0-9a-f]{24}', page.url or ''):   # 12-13：笔记弹层开着先 Esc，不然点搜索框会点到遮罩上
+            await page.keyboard.press('Escape')
+            await asyncio.sleep(_random.uniform(0.8, 1.8))
         box = None
         for sel in ('#search-input', 'input.search-input', 'input[placeholder*="搜索"]'):
             el = await page.query_selector(sel)
@@ -2399,7 +3396,7 @@ async def _search_via_ui(page, keywords: str) -> bool:
         await _rand_sleep(_random.uniform(0.5, 1.3))
         await page.keyboard.press("Enter")
         await page.wait_for_url(re.compile(r"search_result"), timeout=15000)
-        await page.wait_for_function(
+        await _wait_js(page, 
             "() => { const f = window.__INITIAL_STATE__?.search?.feeds; const v = f && (f.value !== undefined ? f.value : f._value); return !!(v && v.length); }",
             timeout=20000)
         return True
@@ -2441,7 +3438,7 @@ async def search_notes(keywords: str, limit: int = 20, verbose: bool = False) ->
             await main_page.goto(search_url, timeout=60000)
 
         # 等待 __INITIAL_STATE__ 加载
-        await main_page.wait_for_function(
+        await _wait_js(main_page, 
             "() => window.__INITIAL_STATE__ !== undefined",
             timeout=30000
         )
@@ -2470,7 +3467,7 @@ async def search_notes(keywords: str, limit: int = 20, verbose: bool = False) ->
                     user = note_card.get('user') or {}
                     interact = note_card.get('interactInfo') or note_card.get('interact_info') or {}
                     cover = note_card.get('cover') or {}
-                    _remember_note_token(item_id, item.get('xsec_token') or item.get('xsecToken') or '')
+                    _remember_note_token(item_id, item.get('xsec_token') or item.get('xsecToken') or '', 'pc_search')
                     unique_items[item_id] = {
                         'id': item_id,
                         'xsecToken': item.get('xsec_token') or item.get('xsecToken') or '',
@@ -2613,6 +3610,33 @@ def _qwen_video_sync(url, timeout=None):
     if not text:
         raise RuntimeError("千问返回为空")
     return text, usage
+
+async def _download_video_browser(page, info, save_dir):
+    """12-13（审查第 14 条）：先让浏览器自己下视频（隔离世界里 fetch，同一个浏览器、同一套网络栈和指纹，页面脚本看不到），
+    失败（跨域不让读、太大）再退回 Python requests。只取 40MB 以内的流。返回 (path, err)。"""
+    for st in _sorted_streams(info):
+        if st.get("size", 0) and st["size"] > 40 * 1024 * 1024:
+            continue
+        for u in [st["url"]] + list(st.get("backup") or []):
+            try:
+                b64 = await page.evaluate("""async (u) => {
+                    const r = await fetch(u, {credentials: 'omit'});
+                    if (!r.ok) return null;
+                    const blob = await r.blob();
+                    if (blob.size > 40 * 1024 * 1024) return null;
+                    return await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1] || null); fr.onerror = () => res(null); fr.readAsDataURL(blob); });
+                }""", u)
+                if b64:
+                    import base64 as _b64
+                    path = os.path.join(save_dir, "video.mp4")
+                    with open(path, "wb") as f:
+                        f.write(_b64.b64decode(b64))
+                    print(f"[video] 浏览器内下载 {os.path.getsize(path)//1024}KB", file=sys.stderr, flush=True)
+                    return path, ""
+            except Exception as e:
+                print(f"[video] 浏览器内下载失败：{str(e)[:80]}", file=sys.stderr, flush=True)
+    return None, "浏览器内下载失败"
+
 
 def _download_video_sync(info, save_dir):
     """下载最小的流到本地（Gemini 兜底、抽帧用）。签名链接不需要登录态；主链失败换备用链接。"""
@@ -2757,7 +3781,10 @@ async def _process_video_note(page, info, title="", include_frames=False):
     vdir = ""
     if (not analysis) or include_frames:
         vdir = tempfile.mkdtemp(prefix="xhs_video_")
-        path, derr = await loop.run_in_executor(None, _download_video_sync, info, vdir)
+        path, derr = await _download_video_browser(page, info, vdir)
+        if not path:
+            print("[video] 退回 Python 直接下载", file=sys.stderr, flush=True)
+            path, derr = await loop.run_in_executor(None, _download_video_sync, info, vdir)
         if not path:
             errs.append(f"视频下载失败：{derr}")
     if not analysis and path:   # 4) Gemini 上传兜底（转 480p 再上传）
@@ -2821,8 +3848,38 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
         
         # 访问帖子链接，保留完整参数
         _cap, _cap_stop = _start_img_capture(main_page, ttl=180.0)
-        await main_page.goto(processed_url, timeout=60000)
-        await _dwell(main_page, _random.uniform(12, 18))
+        _how = await _open_note(main_page, processed_url)
+        if _how == 'dm':   # 私信卡片开在新标签页：抓图监听要挂到新页面上（12-13 审查 bug b）
+            try:
+                _cap_stop()
+            except Exception:
+                pass
+            _cap2, _cap_stop = _start_img_capture(main_page, ttl=180.0)
+            _cap = _cap2
+        try:
+            _mm = re.search(r'/explore/([0-9a-f]{24})', main_page.url or '')
+            if _mm:
+                _mark_read(_mm.group(1))
+        except Exception:
+            pass
+        # 12-13（审查第 8 条）：阅读时间不再"先在开头停满、再一口气滚到底"——开头看 30~50%，其余分摊到往下滚的每一步之间。
+        # 视频笔记按视频时长看（时长 × 0.4~1.0），看的时候手基本离开鼠标。
+        _read_rest = 0.0
+        try:
+            _vi = await _get_video_info(main_page)
+        except Exception:
+            _vi = {}
+        if (_vi or {}).get("type") == "video" and float(_vi.get("duration") or 0) > 0:
+            _rs = max(6.0, min(180.0, float(_vi["duration"]) * _random.uniform(0.4, 1.0)))
+            print(f"[read] 视频 {_vi['duration']}s，看 {_rs:.1f}s", file=sys.stderr, flush=True)
+            await _dwell(main_page, _rs, still=0.35)
+            _read_rest = _random.uniform(3, 10)
+        else:
+            _rs = await _read_secs(main_page)
+            _first = _rs * _random.uniform(0.3, 0.5)
+            _read_rest = _rs - _first
+            print(f"[read] 阅读 {_rs:.1f}s（开头 {_first:.1f}s，其余边滚边看）", file=sys.stderr, flush=True)
+            await _dwell(main_page, _first)
         
         # 检查是否加载了错误页面
         if not main_page:  # 添加空检查
@@ -2858,9 +3915,10 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
         if not main_page:  # 添加空检查
             return "浏览器初始化失败，请重试"
             
-        await _wheel_to_bottom(main_page, 6)   # 真滚轮往下看（内容/评论随之懒加载）
+        await _wheel_to_bottom(main_page, 6, read_budget=_read_rest)   # 真滚轮往下看（内容/评论随之懒加载），阅读时间分摊在每一步
         await _rand_sleep(_random.uniform(1, 2.5))
-        await _wheel_to_top(main_page, 8)
+        if not await main_page.query_selector('.note-scroller'):   # 12-13：笔记里真人几乎不往回滚（实录 0%）
+            await _wheel_to_top(main_page, 8)
         await _rand_sleep(3)  # 等待滚动完成和内容加载
         
         # 打印页面结构片段用于分析
@@ -3366,6 +4424,7 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
         # ── 配图处理 ──────────────────────────────────────────────
         if include_images_effective:
             try:
+                await _flip_carousel(main_page)   # 先翻一遍图，页面会自己把后面的图加载出来
                 # 从页面抓图片 URL
                 img_urls = await main_page.evaluate("""() => {
                     const imgs = [];
@@ -3446,9 +4505,9 @@ async def get_note_comments(note: str, limit: int = 0) -> str:
         processed_url = _add_cached_token(process_url(url))
         print(f"处理后的评论URL: {processed_url}")
         
-        # 访问帖子链接
-        await main_page.goto(processed_url, timeout=60000)
-        await asyncio.sleep(5)  # 等待页面加载
+        # 访问帖子链接（列表里有就点卡片；刚读过就复用）
+        if await _open_note(main_page, processed_url) != 'reuse':
+            await _dwell(main_page, _random.uniform(3, 7))  # 打开后先看一眼（12-13：原来固定 sleep 5 秒、鼠标不动）
         _remember_token_from_url(main_page.url)
         
         # 检查是否加载了错误页面
@@ -3507,13 +4566,13 @@ async def get_note_comments(note: str, limit: int = 0) -> str:
                 continue
         
         # 滚动页面以加载更多评论
-        for i in range(8):
+        for i in range(_random.randint(5, 9)):   # 12-13：轮数、每次滚的格数、停顿都随机（原来固定 8 轮×500px×约1秒）
             try:
                 if not main_page:  # 添加空检查
                     break
                     
-                await _wheel_by(main_page, 500)
-                await _rand_sleep(1)
+                await _wheel_by(main_page, _random.randint(240, 720))
+                await _dwell(main_page, _random.lognormvariate(0.3, 0.5))   # 中位约 1.3s，有长尾：边滚边看评论
                 
                 # 尝试点击"查看更多评论"按钮
                 more_comment_selectors = [
@@ -3736,6 +4795,7 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
         force: 该笔记已评论过时默认拦截并提醒；确实要再评论一次时传 true
     """
     url = _note_url(note)
+    _t0 = _time.time()
     comment = content  # 函数体内沿用 comment 变量名
     _rl = _RateLimit.check('comment')
     if _rl:
@@ -3754,9 +4814,9 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
         avatar_map: dict[str, str] = {}
         at_with_id = _re.findall(r'@([^:\s]+):([0-9a-f]{16,32})', comment)
         for nickname, hexid in at_with_id:
-            key = await _get_user_avatar_key(main_page, hexid)
-            if key:
-                avatar_map[nickname] = key
+            # 12-13：不再先跳到对方主页取头像（真人不会为了 @ 一个人专门去他主页）。
+            # 先记下 hexid，等笔记打开、真正弹出 @ 列表时，再在当前页面（评论区）里按 hexid 找他的头像
+            avatar_map[nickname] = 'hex:' + hexid
             # 将评论里的 @昵称:hexid 替换成 @昵称（picker 搜索只用昵称）
             comment = comment.replace(f'@{nickname}:{hexid}', f'@{nickname}')
     except Exception:
@@ -3768,10 +4828,26 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
         print(f"处理后的评论URL: {processed_url}")
 
         # 访问帖子链接（短链会跳转，所以 note_id 必须在跳转后从最终 URL 取）
-        await main_page.goto(processed_url, timeout=60000, referer="https://www.xiaohongshu.com/explore")
-        await asyncio.sleep(5)  # 等待页面加载
-        _remember_token_from_url(main_page.url)
-        await _skim(main_page)  # 先看一会儿再评论
+        # 刚用 get_note_content 读完这条、页面还停在上面：不重新加载、不重复"看帖"（真人是在同一个页面里读完直接评论）
+        _reuse = False
+        try:
+            _mc = re.search(r'/explore/([0-9a-f]{24})', main_page.url or '')
+            _mt = re.search(r'/explore/([0-9a-f]{24})', processed_url)
+            _reuse = bool(_mc and _mt and _mc.group(1) == _mt.group(1) and (_time.time() - _LAST_READ.get(_mc.group(1), 0)) < 900)
+        except Exception:
+            _reuse = False
+        if _reuse:
+            print("[comment] 刚读过这条笔记且页面还停在上面：不重新加载、不重复看帖", file=sys.stderr, flush=True)
+            _remember_token_from_url(main_page.url)
+            await _dwell(main_page, _random.uniform(1.5, 3.5))
+            _tmark("post_comment: 复用已打开的页面(跳过重新加载和看帖)", _t0)
+        else:
+            await _open_note(main_page, processed_url)
+            await asyncio.sleep(5)  # 等待页面加载
+            _remember_token_from_url(main_page.url)
+            _tmark("post_comment: goto+等待5s完成", _t0)
+            await _skim(main_page)  # 先看一会儿再评论
+            _tmark("post_comment: 看帖(_skim)完成", _t0)
 
         _note_id_match = re.search(r'/(?:explore|discovery/item)/([0-9a-f]{24})', main_page.url) \
             or re.search(r'/explore/([^/?#]+)', processed_url)
@@ -3859,7 +4935,9 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
             'div[contenteditable="true"]',
             'p:has-text("说点什么...")',
             'text="说点什么..."',
-            'text="评论发布后所有人都能看到"'
+            'text="评论发布后所有人都能看到"',
+            '#content-textarea',          # 输入框已展开（激活）状态下没有占位文字
+            '[contenteditable="true"]'
         ]
         
         # 尝试常规选择器
@@ -3923,6 +5001,14 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
             return "未能找到评论输入框，无法发布评论"
         
         # 输入评论内容
+        _tmark("post_comment: 找到评论输入框", _t0)
+        _bx = await _comment_box_state(main_page)
+        _pk = _page_kind(main_page.url)
+        print(f"[state] 评论前：页面={_pk[0]} 笔记={_pk[1][:8]} 评论框={_bx}", file=sys.stderr, flush=True)
+        if _bx and _bx.get("text"):  # 上次失败留下的残留文字，直接打会接在后面一起发出去
+            if not await _clear_comment_residue(main_page):
+                return f"评论框里有残留内容（{_bx['text'][:30]}…），清不掉，为避免发出乱码未发送，请到页面里手动清空后再试"
+            print("[comment] 已清掉评论框里的残留文字", file=sys.stderr, flush=True)
         await _human_click(main_page, comment_input)
         await _rand_sleep(1)
         
@@ -3930,7 +5016,9 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
             return "浏览器初始化失败，请重试"
             
         await _ensure_nl_route(main_page)
+        _tmark("post_comment: 开始打字", _t0)
         await _type_with_at_mention(main_page, comment, avatar_map=avatar_map)
+        _tmark("post_comment: 打字完成", _t0)
         await _rand_sleep(1.5)  # 真人实录：打完到点发送 1.8–2.8s（可适当加快）
 
         # 发送评论（简化发送逻辑）
@@ -3944,6 +5032,7 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
             send_button = await main_page.query_selector('button:has-text("发送")')
             if send_button and await send_button.is_visible():
                 await _human_click(main_page, send_button)
+                _tmark("post_comment: 点了发送", _t0)
                 await _rand_sleep(2)
                 send_success = True
         except Exception as e:
@@ -3983,6 +5072,12 @@ async def post_comment(note: str, content: str, force: bool = False) -> str:
                     _warn += f"\n⚠️ 发送后输入框里还剩内容（{_left[:30]}…），可能只发出去一部分，请到浏览器确认。"
             except Exception:
                 pass
+            _tmark("post_comment: 结束(已发布)", _t0)
+            try:
+                if _note_id:
+                    _mark_read(_note_id)
+            except Exception:
+                pass
             return f"{_history_prefix}已成功发布评论：{comment}{_warn}"
         else:
             return f"发布评论失败，请检查评论内容或网络连接"
@@ -4017,7 +5112,7 @@ async def get_note_images(note: str) -> Any:
     try:
         processed_url = process_url(url)
         _cap, _cap_stop = _start_img_capture(main_page)
-        await main_page.goto(processed_url, timeout=60000)
+        await _open_note(main_page, processed_url)
         await asyncio.sleep(_random.uniform(4, 7))
 
         # 被安全拦截 / 笔记不可见
@@ -4208,7 +5303,7 @@ async def get_notifications(tab: str = "comments", limit: int = 20, only_unrepli
             for msg in msgs:
                 note = msg.get('item_info') or {}
                 nid = note.get('id', '')
-                _remember_note_token(nid, note.get('xsec_token', ''))
+                _remember_note_token(nid, note.get('xsec_token', ''), 'pc_notice')
                 g = groups.setdefault(nid, {'title': (note.get('content') or note.get('display_title') or note.get('displayTitle') or '')[:20], 'items': []})
                 g['items'].append(msg)
             out = [result.rstrip('\n').rstrip('：') + "（回复/点赞时 xsec_token 会自动补，不用传）"]
@@ -4259,7 +5354,7 @@ async def get_notifications(tab: str = "comments", limit: int = 20, only_unrepli
             note_content = note.get('content') or note.get('display_title') or note.get('displayTitle') or ''
             note_id = note.get('id', '')
             note_token = note.get('xsec_token', '')
-            _remember_note_token(note_id, note_token)
+            _remember_note_token(note_id, note_token, 'pc_notice')
             note_url = f"https://www.xiaohongshu.com/explore/{note_id}" if note_id else ''
             if note_url and note_token:
                 note_url += f"?xsec_token={note_token}&xsec_source=pc_notice"
@@ -4318,7 +5413,7 @@ async def _open_user_search(page, keyword: str):
     if not await _search_via_ui(page, keyword):
         await page.goto(f"https://www.xiaohongshu.com/search_result_ai?keyword={quote(keyword)}&source=web_explore_feed", timeout=30000)
         try:
-            await page.wait_for_function("window.__INITIAL_STATE__ !== undefined", timeout=15000)
+            await _wait_js(page, "window.__INITIAL_STATE__ !== undefined", timeout=15000)
         except Exception:
             pass
     await _rand_sleep(1.5)
@@ -4332,6 +5427,27 @@ async def _open_profile_human(page, hex_id: str, token: str):
     """打开作者主页：像真人一样在搜索结果页点作者头像/昵称——小红书这里是在**新标签页**打开的。
     返回 (主页所在页面, 是否新开了标签页)。找不到链接时先用缓存的昵称重新搜一次；还不行才直接 goto（旧做法）。"""
     sel = f'a[href*="/user/profile/{hex_id}"]'
+
+    # 12-13：看自己的主页就点左边栏"我"（站内跳转），不要拼网址
+    try:
+        _me = open(_MY_ID_FILE).read().strip()
+    except Exception:
+        _me = ""
+    if _me and hex_id == _me and 'www.xiaohongshu.com' in (page.url or ''):
+        try:
+            if re.search(r'/explore/[0-9a-f]{24}', page.url or ''):
+                await page.keyboard.press('Escape')
+                await asyncio.sleep(_random.uniform(0.8, 1.6))
+            loc = page.locator(f'a.link-wrapper[href*="/user/profile/{hex_id}"]').first
+            if await loc.count() and await loc.is_visible():
+                await _human_click(page, await loc.element_handle())
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    if f'/user/profile/{hex_id}' in (page.url or ''):
+                        print("[profile] 点左边栏'我'进自己主页", file=sys.stderr, flush=True)
+                        return page, False
+        except Exception as e:
+            print(f"[profile] 点'我'失败：{e}", file=sys.stderr, flush=True)
 
     async def _find():
         if '/search_result' not in (page.url or ''):
@@ -4543,6 +5659,12 @@ async def get_user_notes(user: str, xsec_token: str = "", limit: int = 20) -> st
 
         # 像真人那样在搜索结果里点作者（新标签页打开）；找不到才直接 goto
         up, opened_new = await _open_profile_human(main_page, hex_id, token)
+        if opened_new and XHS_XINPUT:   # 12-13：新标签页也要切前台、校准系统级鼠标（不然整页都是 CDP 鼠标）
+            try:
+                await up.bring_to_front()
+                await _x_prepare(up)
+            except Exception:
+                pass
         await _dwell(up, _random.uniform(3, 5))
 
         # 检查是否被拦截
@@ -4693,9 +5815,9 @@ async def list_feeds(limit: int = 20, verbose: bool = False) -> str:
 
     target = min(limit, 100)
     try:
-        await main_page.goto("https://www.xiaohongshu.com/explore", timeout=30000)
+        await _go_home(main_page)
         try:
-            await main_page.wait_for_function("window.__INITIAL_STATE__ !== undefined", timeout=20000)
+            await _wait_js(main_page, "window.__INITIAL_STATE__ !== undefined", timeout=20000)
         except Exception:
             pass
         await _rand_sleep(2)
@@ -4714,7 +5836,7 @@ async def list_feeds(limit: int = 20, verbose: bool = False) -> str:
             note_card = item.get('noteCard') or item.get('note_card') or {}
             user = note_card.get('user') or {}
             interact = note_card.get('interactInfo') or note_card.get('interact_info') or {}
-            _remember_note_token(item.get('id', ''), item.get('xsec_token') or item.get('xsecToken') or '')
+            _remember_note_token(item.get('id', ''), item.get('xsec_token') or item.get('xsecToken') or '', 'pc_feed')
             items.append({
                 'id': item.get('id', ''),
                 'xsecToken': item.get('xsec_token') or item.get('xsecToken') or '',
@@ -4730,7 +5852,7 @@ async def list_feeds(limit: int = 20, verbose: bool = False) -> str:
         result = f"首页推荐（{len(items)} 条）：\n\n"
         for i, item in enumerate(items, 1):
             if verbose:
-                url = f"https://www.xiaohongshu.com/explore/{item['id']}?xsec_token={item['xsecToken']}&xsec_source=pc_homefeed"
+                url = f"https://www.xiaohongshu.com/explore/{item['id']}?xsec_token={item['xsecToken']}&xsec_source=pc_feed"
                 result += (
                     f"{i}. 【{item['title'] or '无标题'}】  {item['type']}\n"
                     f"   作者: {item['author']}  ❤️{item['likes']}\n"
@@ -4770,7 +5892,7 @@ async def get_my_notes(limit: int = 50) -> str:
     seen_ids = set()
 
     try:
-        page = await browser_context.new_page()
+        page = await _open_publish_page()   # 12-13：点左边栏"发布"进创作者中心（新标签页），下面再点"笔记管理"
         page.set_default_timeout(30000)
 
         # 监听 API 响应
@@ -4795,7 +5917,7 @@ async def get_my_notes(limit: int = 50) -> str:
                                 n.get('xsec_token') or n.get('xsecToken') or
                                 n.get('sec_token') or ''
                             )
-                            _remember_note_token(nid, xsec)  # 之后只给 note_id 也能打开这条笔记
+                            _remember_note_token(nid, xsec, 'pc_user')  # 之后只给 note_id 也能打开这条笔记
                             tab_status = n.get('tab_status')
                             status_label = {0: '草稿', 1: '已发布', 2: '审核中', 3: '违规下架'}.get(tab_status, str(tab_status) if tab_status is not None else '')
                             all_notes.append({
@@ -4815,10 +5937,7 @@ async def get_my_notes(limit: int = 50) -> str:
 
         page.on('response', on_response)
 
-        await page.goto(
-            "https://creator.xiaohongshu.com/new/note-manager?source=official",
-            timeout=30000
-        )
+        await _creator_nav_note_manager(page, "https://creator.xiaohongshu.com/new/note-manager?source=official")
 
         title = await page.title()
         if "登录" in title or "login" in title.lower():
@@ -4870,31 +5989,75 @@ async def get_my_notes(limit: int = 50) -> str:
 
 # ─── 点赞 / 取消点赞 ────────────────────────────────────────────────────────────
 
-async def _navigate_note(note_id: str, xsec_token: str = "") -> tuple:
-    """打开笔记页面，返回 (page, error_str)。page 用完后调用方负责关闭。"""
+async def _release_note_page(page):
+    """_navigate_note 用完后的收尾：新开的标签页关掉；复用的主标签页不能关。"""
+    try:
+        if page is main_page:
+            return
+        if page in _BORROWED_PAGES:  # 借用的是用户自己开着的页面，不能关
+            _BORROWED_PAGES.discard(page)
+            return
+        await page.close()
+    except Exception:
+        pass
+
+
+_BORROWED_PAGES = set()
+
+
+async def _navigate_note(note_id: str, xsec_token: str = "", borrow: bool = False) -> tuple:
+    """打开笔记页面，返回 (page, error_str)。page 用完后调用方负责关闭。
+    borrow=True：浏览器里已有页面停在这条笔记上（比如用户自己开着的）就直接借用，不再新开标签页；
+    借来的页面经 _release_note_page 释放时不会被关。"""
     login_status = await ensure_browser()
     if not login_status:
         return None, "请先登录小红书账号"
     if not browser_context:
         return None, "浏览器上下文未初始化"
 
-    page = await browser_context.new_page()
-    await asyncio.sleep(_random.uniform(0.5, 1.5))
-    page.set_default_timeout(30000)
+    _rp = _reusable_note_page(note_id)
+    if _rp is not None:  # 刚读过/评论过这条、页面还停在上面：直接用，不新开标签页重新加载
+        print("[nav] 页面还停在刚读过的笔记上：复用，不新开标签页", file=sys.stderr, flush=True)
+        await _dwell(_rp, _random.uniform(1.0, 2.5))
+        return _rp, None
 
+    if borrow:
+        try:
+            for _bp in browser_context.pages:
+                if _bp is not main_page and not _bp.is_closed() \
+                        and re.search(r'/explore/' + re.escape(note_id), _bp.url or ''):
+                    print("[nav] 浏览器里已有页面停在这条笔记上：借用，不新开标签页", file=sys.stderr, flush=True)
+                    _BORROWED_PAGES.add(_bp)
+                    await _dwell(_bp, _random.uniform(1.0, 2.5))
+                    return _bp, None
+        except Exception as _e:
+            print(f"[nav] 查找可借用页面出错，改为新开：{_e}", file=sys.stderr, flush=True)
+
+    # 12-13：不再新开标签页拼网址（还硬塞 xsec_source=pc_feed）；在主标签页上走 _open_note（列表里点卡片 / 私信点卡片 / 粘贴链接）
     url = f"https://www.xiaohongshu.com/explore/{note_id}"
     xsec_token = xsec_token or _note_token_cache.get(note_id, '')
     if xsec_token:
-        url += f"?xsec_token={xsec_token}&xsec_source=pc_feed"
-    await page.goto(url, timeout=30000, referer="https://www.xiaohongshu.com/explore")
+        url += f"?xsec_token={xsec_token}&xsec_source={_token_src.get(note_id) or 'pc_feed'}"
+    _how = await _open_note(main_page, url)
+    page = main_page
+    await asyncio.sleep(_random.uniform(2, 4))
+    if _how != 'reuse':
+        # 12-13（审查第 11 条）：新打开的笔记，点赞/收藏/回复前先看一会儿，不要打开两三秒就点
+        try:
+            _rs = await _read_secs(page)
+            await _dwell(page, _rs * _random.uniform(0.3, 0.6))
+            if _random.random() < 0.6:
+                await _wheel_by(page, _random.randint(240, 480))
+                await _dwell(page, _random.uniform(1.0, 3.0))
+        except Exception:
+            pass
 
     title = await page.title()
     if "安全限制" in title:
-        await page.close()
-        return None, f"访问被拦截：{title}"
+        return None, f"访问被拦截：{title}"   # page 现在就是主标签页，不能关
 
     try:
-        await page.wait_for_function("window.__INITIAL_STATE__ !== undefined", timeout=15000)
+        await _wait_js(page, "window.__INITIAL_STATE__ !== undefined", timeout=15000)
     except Exception:
         pass
     await _rand_sleep(1.5)
@@ -4929,7 +6092,7 @@ async def like_note(note: str, xsec_token: str = "", unlike: bool = False) -> st
             const state = window.__INITIAL_STATE__;
             const map = state?.note?.noteDetailMap;
             if (map) {
-                const key = Object.keys(map)[0];
+                const key = state?.note?.currentNoteId || Object.keys(map)[0];
                 return map[key]?.note?.interactInfo?.liked || false;
             }
             return false;
@@ -4954,7 +6117,7 @@ async def like_note(note: str, xsec_token: str = "", unlike: bool = False) -> st
         return f"{action if 'action' in dir() else '操作'}失败：{e}"
     finally:
         await asyncio.sleep(_random.uniform(0.5, 1.2))
-        await page.close()
+        await _release_note_page(page)
 
 
 @mcp.tool()
@@ -4984,7 +6147,7 @@ async def favorite_note(note: str, xsec_token: str = "", unfavorite: bool = Fals
             const state = window.__INITIAL_STATE__;
             const map = state?.note?.noteDetailMap;
             if (map) {
-                const key = Object.keys(map)[0];
+                const key = state?.note?.currentNoteId || Object.keys(map)[0];
                 return map[key]?.note?.interactInfo?.collected || false;
             }
             return false;
@@ -5008,7 +6171,7 @@ async def favorite_note(note: str, xsec_token: str = "", unfavorite: bool = Fals
         return f"{action if 'action' in dir() else '操作'}失败：{e}"
     finally:
         await asyncio.sleep(_random.uniform(0.5, 1.2))
-        await page.close()
+        await _release_note_page(page)
 
 
 async def _reply_via_notification(comment_id: str, content: str):
@@ -5215,7 +6378,7 @@ async def _reply_comment_impl(note_id: str, comment_id: str, content: str, xsec_
         return f"回复失败：{e}"
     finally:
         await asyncio.sleep(_random.uniform(0.5, 1.2))
-        await page.close()
+        await _release_note_page(page)
 
 
 @mcp.tool()
@@ -5356,7 +6519,132 @@ async def like_comment(note: str, comment_id: str, xsec_token: str = "", unlike:
         return f"{action if 'action' in dir() else '操作'}失败：{e}"
     finally:
         await asyncio.sleep(_random.uniform(0.5, 1.2))
-        await page.close()
+        await _release_note_page(page)
+
+
+@mcp.tool()
+async def delete_comment(note: str, comment_id: str, xsec_token: str = "") -> str:
+    """删除自己在笔记下发的某条评论（只能删自己的；别人的评论没有删除入口，会直接报错）。
+
+    示例: delete_comment(note="笔记链接或 id", comment_id="来自 get_note_comments")
+
+    Args:
+        note: 笔记链接（带 xsec_token 最稳）或 24 位 note_id；只给 id 时 token 自动从缓存补
+        comment_id: 要删的评论 ID（一级评论或楼中楼回复都行）
+        xsec_token: 笔记的 xsec_token
+    """
+    note_id, xsec_token = _note_id_token(note, xsec_token)
+    _rl = _RateLimit.check('delete')
+    if _rl:
+        return _rl
+
+    page, err = await _navigate_note(note_id, xsec_token, borrow=True)
+    if err:
+        return err
+
+    try:
+        await _rand_sleep(2)
+        selector = f"#comment-{comment_id}"
+        comment_el = None
+        for _i in range(30):
+            comment_el = await page.query_selector(selector)
+            if comment_el:
+                break
+            if _i % 3 == 2:
+                await _expand_replies(page, rounds=1)  # 楼中楼默认折叠，展开后才能定位
+                comment_el = await page.query_selector(selector)
+                if comment_el:
+                    break
+            await _wheel_by(page, (await page.evaluate("innerHeight")) * 0.8)
+            await _rand_sleep(0.8)
+
+        if not comment_el:
+            return f"找不到评论 {comment_id}"
+
+        # 只有自己的评论才带 .delete-dropdown（"···"菜单），别人的没有
+        more_btn = await comment_el.query_selector(".comment-menu .delete-dropdown")
+        if not more_btn:
+            return "删除失败：这条评论没有删除入口（不是自己发的评论）"
+
+        preview = ""
+        try:
+            preview = (await comment_el.evaluate(
+                "el => (el.querySelector('.note-text')?.innerText || '').slice(0, 60)")).strip()
+        except Exception:
+            pass
+
+        await _wheel_into_view(more_btn)
+        await _rand_sleep(0.5)
+        await _human_click(page, element=more_btn)
+        await _rand_sleep(0.8)
+
+        # 菜单挂在 body 下，取可见的"删除评论"项
+        item = None
+        for _ in range(8):
+            for cand in await page.query_selector_all(".dropdown-container.comment-delete-dropdown .menu-item"):
+                try:
+                    if not await cand.is_visible():
+                        continue
+                    if "删除" in ((await cand.inner_text()) or ""):
+                        item = cand
+                        break
+                except Exception:
+                    continue
+            if item:
+                break
+            await asyncio.sleep(0.4)
+        if not item:
+            return "删除失败：点开了菜单但没找到「删除评论」项"
+
+        await _human_click(page, element=item)
+        await _rand_sleep(1.0)
+
+        # 若弹出二次确认，点确认（没有就跳过）。不猜弹窗 class：找文字恰为确认类、可见、且不在评论区/下拉菜单里的叶子元素
+        for _ in range(6):
+            _h = await page.evaluate_handle("""() => {
+                const ok = new Set(['确认', '确定', '确认删除', '删除']);
+                const vis = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+                for (const el of document.querySelectorAll('button, div, span, a')) {
+                    if (el.children.length > 0) continue;
+                    if (!ok.has((el.textContent || '').trim())) continue;
+                    if (el.closest('.comment-item, .comment-delete-dropdown, .note-text')) continue;
+                    if (!vis(el)) continue;
+                    return el.closest('button') || el;
+                }
+                return null;
+            }""")
+            confirm = _h.as_element()
+            if confirm:
+                print("[delete_comment] 发现确认弹窗，点确认", file=sys.stderr, flush=True)
+                await _human_click(page, element=confirm)
+                await _rand_sleep(1.0)
+                break
+            await asyncio.sleep(0.5)
+
+        # 校验：评论节点应已消失
+        gone = False
+        for _ in range(8):
+            if not await page.query_selector(selector):
+                gone = True
+                break
+            await asyncio.sleep(0.6)
+        if not gone:
+            return "删除可能未成功：评论仍在页面上，请刷新确认"
+
+        _RateLimit.record('delete')
+        try:
+            _record_comment('deleted', note_id, comment_id, preview)
+        except Exception:
+            pass
+        await _dwell(page, _random.uniform(3, 7))  # 删完别秒关：真人会看一眼结果再走
+        return f"✅ 已删除评论 {comment_id}：{preview}"
+
+    except Exception as e:
+        return f"删除评论失败：{e}"
+    finally:
+        await asyncio.sleep(_random.uniform(0.5, 1.2))
+        await _release_note_page(page)
 
 
 def _make_text_image(title: str, content: str, output_path: str) -> None:
@@ -5570,14 +6858,10 @@ async def delete_note(note: str) -> str:
         return "请先登录小红书账号"
     if not browser_context:
         return "浏览器上下文未初始化"
-    page = await browser_context.new_page()
+    page = await _open_publish_page()   # 12-13：点左边栏"发布"进创作者中心（新标签页），再点"笔记管理"
 
     try:
-        await page.goto(
-            "https://creator.xiaohongshu.com/creator/notemanage",
-            wait_until="domcontentloaded",
-            timeout=30000,
-        )
+        await _creator_nav_note_manager(page, "https://creator.xiaohongshu.com/creator/notemanage")
         try:
             await page.wait_for_load_state("networkidle", timeout=8000)
         except Exception:
@@ -5663,14 +6947,27 @@ async def _open_publish_page():
                     except Exception:
                         continue
                 if link is not None:
-                    async with mp.context.expect_page(timeout=10000) as pi:
-                        await _human_click(mp, element=link)
-                    newp = await pi.value
+                    try:
+                        async with mp.context.expect_page(timeout=10000) as pi:
+                            await _human_click(mp, element=link)
+                        newp = await pi.value
+                    except Exception:
+                        # 12-13：刚解锁时第一下点击可能只是把窗口激活了（被吃掉），再点一次
+                        print("[publish] 点'发布'没开出新标签页，再点一次", file=sys.stderr, flush=True)
+                        await _rand_sleep(1.2)
+                        continue
                     newp.set_default_timeout(30000)
                     try:
                         await newp.wait_for_load_state("domcontentloaded", timeout=40000)
                     except Exception:
                         pass
+                    if XHS_XINPUT:   # 12-13：新标签页也走系统级鼠标
+                        try:
+                            await newp.bring_to_front()
+                            await _rand_sleep(1.5)
+                            await _x_prepare(newp)
+                        except Exception:
+                            pass
                     return newp
                 if attempt == 0:  # 可能被笔记弹层盖住：真人按 Esc 退出
                     await mp.keyboard.press("Escape")
@@ -5680,6 +6977,36 @@ async def _open_publish_page():
     page = await browser_context.new_page()
     await page.goto(_pub_url, wait_until="domcontentloaded", timeout=60000)
     return page
+
+
+async def _creator_nav_note_manager(page, fallback_url: str):
+    """12-13：在创作者中心里像真人一样点左侧"笔记管理"进去；点不到才在同一个标签页里直接打开网址。"""
+    try:
+        await _rand_sleep(_random.uniform(1.5, 3.0))
+        loc = None
+        for cand in (page.locator('a[href*="note-manager"], a[href*="notemanage"]'), page.get_by_text("笔记管理", exact=True)):
+            try:
+                n = await cand.count()
+                for i in range(min(n, 6)):
+                    if await cand.nth(i).is_visible():
+                        loc = cand.nth(i)
+                        break
+            except Exception:
+                continue
+            if loc is not None:
+                break
+        if loc is not None:
+            await _human_click(page, element=await loc.element_handle())
+            for _ in range(30):
+                await asyncio.sleep(0.5)
+                if 'note-manager' in (page.url or '') or 'notemanage' in (page.url or ''):
+                    print("[creator] 点'笔记管理'进去", file=sys.stderr, flush=True)
+                    return True
+    except Exception as e:
+        print(f"[creator] 点'笔记管理'失败：{e}", file=sys.stderr, flush=True)
+    await page.goto(fallback_url, wait_until="domcontentloaded", timeout=30000)
+    print("[creator] 直接打开笔记管理网址", file=sys.stderr, flush=True)
+    return False
 
 
 @mcp.tool()
@@ -5961,8 +7288,10 @@ def _dm_text(msg: dict) -> str:
         _id = f"（note_id: {_m.group(1)}）" if _m else ""
         # 分享卡片的 link 是 App 协议（xhsdiscover://item/...），带 xsec_token；转成网页链接，可直接传给 get_note_content
         _tok = re.search(r'xsec_token=([^&]+)', _link)
+        if _m:
+            _dm_shared_remember(_m.group(1), card.get('title'))
         if _m and _tok:
-            _remember_note_token(_m.group(1), _tok.group(1))  # 缓存，之后即使只传 note_id 链接也能补 token
+            _remember_note_token(_m.group(1), _tok.group(1), 'app_share')  # 缓存，之后即使只传 note_id 链接也能补 token
             _link = f"https://www.xiaohongshu.com/explore/{_m.group(1)}?xsec_token={_tok.group(1)}&xsec_source=app_share"
         return f"[分享笔记] {card.get('title')} {_id}\n    链接: {_link}"
     return o.get('front_chain') or '[非文字消息]'
@@ -6001,8 +7330,7 @@ async def _enter_chat(page):
             except Exception:
                 pass
         if 'xiaohongshu.com' not in page.url or '/chat' in page.url or '/notification' in page.url or re.search(r'/explore/[0-9a-f]{20,}', page.url or ''):
-            await page.goto("https://www.xiaohongshu.com/explore", timeout=30000)
-            await asyncio.sleep(_random.uniform(3, 6))
+            await _go_home(page)
         else:
             await asyncio.sleep(_random.uniform(1, 3))
         entered = False
@@ -6145,6 +7473,8 @@ async def read_chat(user: str, limit: int = 20) -> str:
                     return err
                 info = chat.get('info') or {}
                 name = info.get('user_name') or info.get('nickname') or ''
+                global _DM_CURRENT_CHAT
+                _DM_CURRENT_CHAT = name
                 cap = {}
                 hist = []
 
@@ -6167,6 +7497,7 @@ async def read_chat(user: str, limit: int = 20) -> str:
                 finally:
                     page.remove_listener('response', on_resp)
                 await asyncio.sleep(_random.uniform(2, 3.5))  # 多等一会，把页面补发的几次 history 请求都收齐
+                await _dwell(page, _random.uniform(3, 10))    # 12-13（审查第 16 条）：看一会儿聊天内容再走，不要一打开就离开
             finally:
                 await _watch_leave_notifications(page)
     except _RiskBlocked:

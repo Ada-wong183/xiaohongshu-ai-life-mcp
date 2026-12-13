@@ -116,6 +116,11 @@ Claude Code 的 `~/.claude.json` 里加入：
 | `XHS_AUTOCLOSE_MIN` | 看门狗和闲逛都关着时，MCP 空闲多少分钟后自动关闭 Chrome（下次调用自动重启），默认 `60`，`0` 不自动关；若 Chrome 里开着非小红书标签页则不关 |
 | `XHS_CHROME_PROFILE` | Chrome 用户数据目录，默认 `~/chrome-real`（见下方说明） |
 | `XHS_CALL_LOG` | 工具调用日志路径，默认 `~/xhs-calls.log`（每次调用一行：时间 / 工具 / 状态 / 耗时 / 参数 / 结果摘要，1MB×3 轮转） |
+| `XHS_XINPUT` | 鼠标走系统级注入（X11 XTEST），默认 `1`；不是 X11 桌面（Wayland、macOS、Windows）请设 `0`，退回 CDP 鼠标 |
+| `XHS_MINIMIZE_AFTER` | 工具用完多少秒后把 Chrome 最小化（之后系统照常熄屏锁屏），默认 `90`（实际 ×0.7~1.4 随机） |
+| `XHS_ASYNC` | `0` 关闭"后台执行"，工具调用直接等结果返回；无论开关，浏览器类工具都串行执行 |
+
+> 系统级鼠标需要：`pip install python-xlib`，以及 `wmctrl`、`xdotool`、`xprop`、`xset`（Ubuntu：`sudo apt install wmctrl xdotool x11-utils x11-xserver-utils`）。用前会通过 `loginctl unlock-session` 免密解锁屏幕，请只在你自己专用的机器上开启。
 
 ---
 
@@ -288,6 +293,14 @@ tail -n 0 -F ~/xhs-wake-events.log
 | closed Shadow DOM | 不往页面注入任何脚本；发布按钮这类 closed shadow 里的元素，通过调试协议的 DOM 域读取坐标，再用真鼠标点击 |
 | 调用日志 | 每次工具调用在 `~/xhs-calls.log` 里留一行，排查超时/空结果/未登录一眼能看出 |
 | 空闲自动关 Chrome | 长时间不用就关掉 Chrome 省内存（见 `XHS_AUTOCLOSE_MIN`） |
+| 真实焦点状态 | patchright 默认开启"焦点仿真"（页面永远有焦点、永远可见），启动时自动给驱动打补丁关掉；动手前把 Chrome 窗口恢复、标签页切到前台 |
+| 系统级鼠标 | 鼠标移动/点击/滚轮通过 X11 XTEST 注入，和真鼠标走同一条输入管线：坐标落在物理像素上、125Hz 采样会被 Chrome 按帧合并、滚轮 deltaY 随页面缩放变化；首次使用时用一次真实移动校准坐标。用完一会儿自动最小化 Chrome |
+| 打开笔记像真人 | 列表/搜索结果里有就点卡片（站内弹层）；私信分享的去私信里点卡片（新标签页）；文字分享的短链按"粘贴到地址栏"打开；页面已停在该笔记就直接复用；回首页、进"我"、进创作者中心都点侧栏 |
+| 来源参数 | 补 `xsec_token` 时按它真实的来源（搜索/推荐/通知/私信/主页）补 `xsec_source` |
+| 阅读节奏 | 停留时长按正文字数估（带长尾随机），分摊到右栏逐步下滑之间；视频按视频时长看；看评论、展开回复、翻轮播都有随机节奏；阅读时鼠标是"偶尔轻轻一动"的小幅连续移动 |
+| 中文标点按键 | 中文标点按输入法下的物理键发送（keydown Process/229 → 上屏 → keyup） |
+| WebGL 自检 | 连上 Chrome 时检查 WebGL，没有（GPU 进程崩过）就重启 Chrome 一次 |
+| 不进页面主世界 | 等待页面状态用外部轮询，不用 `wait_for_function`（它会在页面主世界里装脚本、用 eval 轮询） |
 
 ## ❓ 常见问题
 
