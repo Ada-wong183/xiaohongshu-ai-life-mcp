@@ -300,7 +300,7 @@ tail -n 0 -F ~/xhs-wake-events.log
 | 阅读节奏 | 停留时长按正文字数估（带长尾随机），分摊到右栏逐步下滑之间；视频按视频时长看；看评论、展开回复、翻轮播都有随机节奏；阅读时鼠标是"偶尔轻轻一动"的小幅连续移动 |
 | 中文标点按键 | 中文标点按输入法下的物理键发送（keydown Process/229 → 上屏 → keyup） |
 | WebGL 自检 | 连上 Chrome 时检查 WebGL，没有（GPU 进程崩过）就重启 Chrome 一次 |
-| 不进页面主世界 | 等待页面状态用外部轮询，不用 `wait_for_function`（它会在页面主世界里装脚本、用 eval 轮询） |
+| 不经过页面的 eval | 读页面自己的数据（`__INITIAL_STATE__`）改用 CDP `Runtime.evaluate` 直接执行——patchright 在主世界执行是调页面的 `window.eval`，页面换掉 eval 就能看到；等待页面状态也不用 `wait_for_function`。本地探针（Runtime.enable 泄漏、console getter、debugger 停顿、自动化全局变量、eval 钩子）与未连调试器的 Chrome 结果一致 |
 
 ## ❓ 常见问题
 

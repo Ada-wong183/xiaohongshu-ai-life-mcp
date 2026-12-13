@@ -77,15 +77,37 @@ def _patch_main_world_eval():
             _orig = getattr(_cls, _name, None)
             if _orig is None:
                 continue
-            def _mk(orig):
+            def _mk(orig, cls=_cls, name=_name):
                 @functools.wraps(orig)
                 async def _w(self, *a, **kw):
                     if "isolated_context" not in kw:
                         src = a[0] if a and isinstance(a[0], str) else ""
-                        kw["isolated_context"] = not any(m in src for m in _MAIN_WORLD_MARKERS)
+                        need_main = any(m in src for m in _MAIN_WORLD_MARKERS)
+                        # 12-13：patchright 在主世界执行是调页面的 window.eval——页面只要换掉 eval 就能看到我们执行的每一句
+                        # （本地探针页实测抓到）。Page.evaluate 要进主世界时改走 CDP Runtime.evaluate：
+                        # 直接编译执行，不经过 window.eval，也不需要 Runtime.enable。
+                        if need_main and cls is _pr_api.Page and name == "evaluate":
+                            return await _main_world_eval(self, src, a[1] if len(a) > 1 else None)
+                        kw["isolated_context"] = not need_main
                     return await orig(self, *a, **kw)
                 return _w
             setattr(_cls, _name, _mk(_orig))
+
+
+async def _main_world_eval(page, src: str, arg=None):
+    sess = getattr(page, "_mw_sess", None)
+    if sess is None:
+        sess = await page.context.new_cdp_session(page)
+        page._mw_sess = sess
+    s2 = src.strip()
+    is_fn = s2.startswith("(") and "=>" in s2.split("{", 1)[0] or s2.startswith("function") or s2.startswith("async")
+    expr = f"({s2})({json.dumps(arg, ensure_ascii=False) if arg is not None else ''})" if is_fn else s2
+    r = await sess.send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True,
+                                              "silent": True})
+    if r.get("exceptionDetails"):
+        ed = r["exceptionDetails"]
+        raise Exception("主世界执行出错：" + str((ed.get("exception") or {}).get("description") or ed.get("text"))[:200])
+    return (r.get("result") or {}).get("value")
 
 
 _patch_main_world_eval()
@@ -238,6 +260,9 @@ async def _browser_download_images(urls, save_dir, prefix="img", captured=None):
             # 取不到才走老办法（新标签页打开图片地址）
             try:
                 _sess = await _ime_cdp(main_page)
+                if not getattr(main_page, "_pg_enabled", False):
+                    await _sess.send("Page.enable")   # 12-13：不开 Page 域 getResourceContent 会报 Agent is not enabled
+                    main_page._pg_enabled = True
                 _tree = await _sess.send("Page.getFrameTree")
                 _rc = await _sess.send("Page.getResourceContent", {"frameId": _tree["frameTree"]["frame"]["id"], "url": u})
                 if _rc and _rc.get("content"):
