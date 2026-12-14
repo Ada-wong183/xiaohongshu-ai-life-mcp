@@ -2407,6 +2407,25 @@ async def _open_note(page, url: str) -> str:
                 return 'reuse'
         except Exception:
             pass
+    # 12-14：正停在通知页、通知里就有这篇（@我/评论我）——直接点这条通知进笔记，别绕去私信或拼网址
+    if nid and '/notification' in cur and _time.time() - _LAST_MENTIONS["t"] < 600:
+        try:
+            _ids = [((m.get('item_info') or {}).get('id') or '') for m in _LAST_MENTIONS["msgs"]]
+            if nid in _ids:
+                _it = page.locator('.tabs-content-container > .container').nth(_ids.index(nid))
+                _el = await _it.locator('.interaction-content, .extra, img').first.element_handle(timeout=4000)
+                await _wheel_into_view(_el)
+                await _dwell(page, _random.uniform(0.8, 2.0))
+                await _human_click(page, element=_el)
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    if nid in (page.url or '') and await page.query_selector('#detail-desc, #detail-title'):
+                        print(f"[open] {nid} 点通知进笔记", file=sys.stderr, flush=True)
+                        return 'card'
+                print(f"[open] {nid} 点通知没进到笔记，改走其他路径", file=sys.stderr, flush=True)
+                cur = page.url or ''
+        except Exception as e:
+            print(f"[open] 点通知失败：{e}", file=sys.stderr, flush=True)
     # 私信里分享来的：去私信点卡片（新标签页打开），这个新标签页接替 main_page，私信标签页关掉——像真人看完就留在笔记页
     if nid and nid in _dm_shared_load():
         newp = await _open_note_from_dm(page, nid)
@@ -5513,6 +5532,8 @@ async def get_notifications(tab: str = "comments", limit: int = 20, only_unrepli
             return f"暂无{tab_label}通知（或接口未响应）"
 
         msgs = captured['data'].get('data', {}).get('message_list', [])
+        if tab == "comments":
+            _note_mentions(msgs)
         has_more = captured['data'].get('data', {}).get('has_more', False)
 
         if not msgs:
@@ -6417,6 +6438,67 @@ async def favorite_note(note: str, xsec_token: str = "", unfavorite: bool = Fals
         await _release_note_page(page)
 
 
+# ── 通知里的评论：记下见过的，回复/点赞时点通知直接跳到楼层（12-14）──────────────
+_NOTIF_CIDS = {}                       # comment_id -> 最近在通知里见到的时间
+_LAST_MENTIONS = {"t": 0.0, "msgs": []}
+
+
+def _note_mentions(msgs):
+    now = _time.time()
+    _LAST_MENTIONS.update(t=now, msgs=list(msgs or []))
+    for m in msgs or []:
+        cid = (m.get('comment_info') or {}).get('id', '')
+        if cid:
+            _NOTIF_CIDS[cid] = now
+
+
+def _cid_in_notifications(cid: str) -> bool:
+    return bool(cid) and _time.time() - _NOTIF_CIDS.get(cid, 0) < 3 * 86400
+
+
+async def _open_comment_via_notification(page, comment_id: str) -> bool:
+    """在通知页点这条评论的内容 → 当前标签页跳到笔记、页面自己把这条评论滚到屏幕上（12-14 实测）。
+    不在通知页就先进去。成功返回 True（page 停在笔记上、评论在视口里）。"""
+    try:
+        msgs = _LAST_MENTIONS["msgs"] if ('/notification' in (page.url or '') and _time.time() - _LAST_MENTIONS["t"] < 300) else None
+        if not msgs:
+            cap = {}
+
+            async def on_resp(r):
+                if '/you/mentions' in r.url:
+                    try:
+                        cap['d'] = await r.json()
+                    except Exception:
+                        pass
+            page.on('response', on_resp)
+            try:
+                await _enter_notifications(page)
+                await _rand_sleep(2.5)
+            finally:
+                page.remove_listener('response', on_resp)
+            msgs = ((cap.get('d') or {}).get('data') or {}).get('message_list') or []
+            _note_mentions(msgs)
+        ids = [(m.get('comment_info') or {}).get('id', '') for m in msgs]
+        if comment_id not in ids:
+            return False
+        item = page.locator('.tabs-content-container > .container').nth(ids.index(comment_id))
+        el = await item.locator('.interaction-content').first.element_handle(timeout=5000)
+        await _wheel_into_view(el)
+        await _dwell(page, _random.uniform(0.8, 2.0))
+        await _human_click(page, element=el)
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            ok = await page.evaluate("""(cid) => { const e = document.querySelector('#comment-' + cid);
+                if (!e) return false; const r = e.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }""", comment_id)
+            if ok:
+                print(f"[notif] 点通知里的评论，跳到楼层 {comment_id}", file=sys.stderr, flush=True)
+                await _dwell(page, _random.uniform(1.5, 3.5))
+                return True
+    except Exception as e:
+        print(f"[notif] 从通知跳到楼层失败：{e}", file=sys.stderr, flush=True)
+    return False
+
+
 async def _reply_via_notification(comment_id: str, content: str):
     """在通知页直接回复（真人最常见的回复路径）。
     返回 (handled, msg)：handled=False 表示通知里没找到这条/没能打开回复框，什么都没发，调用方可走原路径。"""
@@ -6441,6 +6523,7 @@ async def _reply_via_notification(comment_id: str, content: str):
         page.remove_listener('response', on_resp)
 
     msgs = ((cap.get('d') or {}).get('data') or {}).get('message_list') or []
+    _note_mentions(msgs)
     ids = [(m.get('comment_info') or {}).get('id', '') for m in msgs]
     if comment_id not in ids:
         return False, ''
@@ -6529,35 +6612,45 @@ async def _reply_comment_impl(note_id: str, comment_id: str, content: str, xsec_
     # 优先在通知页直接回复（别人回我的评论都在通知里），找不到再打开笔记页
     if not await ensure_browser():
         return "请先登录小红书账号"
-    _handled, _msg, _recorded = False, '', False
-    try:
-        async with _notif_page_lock:
-            try:
-                _handled, _msg = await _reply_via_notification(comment_id, content)
-                if _handled and _msg.startswith('✅'):
-                    # 发出去了就先记账：后面"离开通知页"卡住（10-22 的 300s 超时就是这类）也不会漏记、不会被当成没发
-                    _record_comment('replied', note_id, comment_id=comment_id, content=content)
-                    _RateLimit.record('reply')
-                    _recorded = True
-            finally:
-                if main_page is not None and not main_page.is_closed():
-                    try:  # 回复完回首页；限时 30s，失败也不影响已发出的回复
-                        await asyncio.wait_for(_watch_leave_notifications(main_page), 30)
-                    except Exception as _le:
-                        print(f"[notif_reply] 离开通知页出错/超时（回复已处理）：{_le}", file=sys.stderr, flush=True)
-    except _RiskBlocked:
-        raise
-    except Exception as e:
-        print(f"[notif_reply] 通知页回复失败，改走笔记页：{e}", file=sys.stderr, flush=True)
-        if not _recorded:  # 已经发出并记账的，绝不能再走笔记页重发一遍
-            _handled, _msg = False, ''
+    _handled, _msg, _recorded, _jumped = False, '', False, False
+    # 12-14：只有这条评论在通知里见过（或页面正停在通知页）才走通知；评论区里看到的评论直接去笔记页，不绕通知
+    _via_notif = _cid_in_notifications(comment_id) or '/notification' in ((main_page.url if main_page else '') or '')
+    if _via_notif:
+        try:
+            async with _notif_page_lock:
+                try:
+                    _handled, _msg = await _reply_via_notification(comment_id, content)
+                    if _handled and _msg.startswith('✅'):
+                        # 发出去了就先记账：后面"离开通知页"卡住（10-22 的 300s 超时就是这类）也不会漏记、不会被当成没发
+                        _record_comment('replied', note_id, comment_id=comment_id, content=content)
+                        _RateLimit.record('reply')
+                        _recorded = True
+                finally:
+                    if main_page is not None and not main_page.is_closed():
+                        if not _handled:
+                            # 通知里回不了：点通知里这条评论，直接跳到笔记里它所在的楼层（不退回首页重新找）
+                            _jumped = await _open_comment_via_notification(main_page, comment_id)
+                        if not _jumped:
+                            try:  # 回复完回首页；限时 30s，失败也不影响已发出的回复
+                                await asyncio.wait_for(_watch_leave_notifications(main_page), 30)
+                            except Exception as _le:
+                                print(f"[notif_reply] 离开通知页出错/超时（回复已处理）：{_le}", file=sys.stderr, flush=True)
+        except _RiskBlocked:
+            raise
+        except Exception as e:
+            print(f"[notif_reply] 通知页回复失败，改走笔记页：{e}", file=sys.stderr, flush=True)
+            if not _recorded:  # 已经发出并记账的，绝不能再走笔记页重发一遍
+                _handled, _msg = False, ''
     if _handled:
         if _msg.startswith('✅') and not _recorded:
             _record_comment('replied', note_id, comment_id=comment_id, content=content)
             _RateLimit.record('reply')
         return f"{_reply_history_prefix}{_msg}"
 
-    page, err = await _navigate_note(note_id, xsec_token)
+    if _jumped:
+        page, err = main_page, None   # 已经停在笔记里这条评论的楼层上
+    else:
+        page, err = await _navigate_note(note_id, xsec_token)
     if err:
         return err
 
@@ -6712,7 +6805,15 @@ async def like_comment(note: str, comment_id: str, xsec_token: str = "", unlike:
     if _rl:
         return _rl
 
-    page, err = await _navigate_note(note_id, xsec_token)
+    _jumped = False
+    if _cid_in_notifications(comment_id) and await ensure_browser():
+        # 12-14：通知里见过的评论（别人回我的）——点通知直接跳到楼层，不用打开笔记再一屏屏找
+        async with _notif_page_lock:
+            _jumped = await _open_comment_via_notification(main_page, comment_id)
+    if _jumped:
+        page, err = main_page, None
+    else:
+        page, err = await _navigate_note(note_id, xsec_token)
     if err:
         return err
 
