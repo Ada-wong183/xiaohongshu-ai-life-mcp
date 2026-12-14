@@ -823,6 +823,7 @@ XHS_MINIMIZE_AFTER = float(os.environ.get("XHS_MINIMIZE_AFTER", "90"))
 
 async def _x_minimize_later():
     try:
+        await _await_tail()
         await asyncio.sleep(XHS_MINIMIZE_AFTER * _random.uniform(0.7, 1.4))
         import subprocess as _sp
         wid = await asyncio.to_thread(_x_chrome_wid)
@@ -854,6 +855,35 @@ async def _wait_js(page, expression: str, timeout: float = 20000):
         if _time.time() >= end:
             raise TimeoutError(f"等待超时：{expression[:60]}")
         await asyncio.sleep(_random.uniform(0.3, 0.5))
+
+
+# ── 先返回结果、后台接着"读"（12-13）──────────────────────────────────────
+# get_note_content 拿到正文/评论/配图就先返回，剩下的阅读停留、往下滑在后台继续做。
+# 下一个浏览器工具会先等后台读完（像真人看完再操作）；"用完最小化"也从后台读完才开始计时。
+_TAIL = [None]
+
+
+async def _await_tail(limit: float = 300):
+    t = _TAIL[0]
+    if t is not None and not t.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(t), timeout=limit)
+        except Exception:
+            pass
+
+
+def _tail_started() -> bool:
+    return _TAIL[0] is not None and not _TAIL[0].done()
+
+
+def _start_tail(coro_fn):
+    async def _run():
+        try:
+            await coro_fn()
+            print("[read] 后台阅读结束", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[read] 后台阅读出错：{e}", file=sys.stderr, flush=True)
+    _TAIL[0] = asyncio.ensure_future(_run())
 
 
 async def _page_dpr(page) -> float:
@@ -1753,6 +1783,7 @@ def _bg(fn):
             if _BG_LOCK[0] is None:
                 _BG_LOCK[0] = asyncio.Lock()
             async with _BG_LOCK[0]:
+                await _await_tail()   # 上一篇还在后台"读"，读完再动手
                 return await fn(*args, **kwargs)
         return _serial
 
@@ -2206,6 +2237,56 @@ def _dm_shared_remember(nid: str, title) -> None:
     except Exception:
         pass
 
+async def _dm_find_card(page, key: str, max_rounds: int = 18):
+    """12-13：在私信里像真人一样往上翻聊天记录找那张分享卡片。
+    鼠标放在消息列表上往上滚几格、停一下看看；卡片出现且在屏幕里就返回它；
+    卡片在 DOM 里但不在屏幕里就朝它滚；滚到顶也不再加载更早消息就放弃（返回 None）。"""
+    js_box = """() => {
+        const item = document.querySelector('.chat-item');
+        let e = item && item.parentElement;
+        while (e && e !== document.body) {
+            const s = getComputedStyle(e);
+            if (/(auto|scroll)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 20) {
+                const r = e.getBoundingClientRect();
+                return {x: r.x, y: r.y, w: r.width, h: r.height, top: e.scrollTop, n: document.querySelectorAll('.chat-item').length};
+            }
+            e = e.parentElement;
+        }
+        return null;
+    }"""
+    stuck = 0
+    for _ in range(max_rounds):
+        cards = page.locator('.xhs-im-bubble-card-note', has_text=key)
+        box = await page.evaluate(js_box)
+        if await cards.count():
+            cb = await cards.last.bounding_box()
+            if cb and box and box['y'] + 10 <= cb['y'] and cb['y'] + min(cb['height'], 60) <= box['y'] + box['h'] - 10:
+                print(f"[open] 私信里找到卡片「{key}」（翻了 {_} 次）", file=sys.stderr, flush=True)
+                return cards.last
+        if not box:
+            return cards.last if await cards.count() else None
+        mp = getattr(page, '_mpos', None)
+        if not mp or not (box['x'] + 10 <= mp[0] <= box['x'] + box['w'] - 10 and box['y'] + 10 <= mp[1] <= box['y'] + box['h'] - 10):
+            await _human_move(page, box['x'] + box['w'] * _random.uniform(0.3, 0.7), box['y'] + box['h'] * _random.uniform(0.35, 0.65))
+            await asyncio.sleep(_random.uniform(0.2, 0.6))
+        if await cards.count() and cb:   # 卡片已加载但不在屏幕里：朝它滚
+            dy = cb['y'] + cb['height'] / 2 - (box['y'] + box['h'] / 2)
+            await _human_wheel(page, max(-900, min(900, dy)))
+        else:                             # 还没加载：往上翻（顶部会自动加载更早的消息）
+            await _human_wheel(page, -_random.randint(360, 720))
+        await _dwell(page, _random.uniform(0.8, 2.4))   # 翻的时候扫一眼聊天内容
+        box2 = await page.evaluate(js_box)
+        if box2 and abs(box2['top'] - box['top']) < 2 and box2['n'] == box['n'] and not await cards.count():
+            stuck += 1
+            if stuck >= 2:
+                print(f"[open] 私信翻到顶也没找到卡片「{key}」", file=sys.stderr, flush=True)
+                return None
+            await asyncio.sleep(_random.uniform(1.0, 2.0))   # 可能在加载更早的消息，等一等
+        else:
+            stuck = 0
+    return None
+
+
 async def _open_note_from_dm(page, nid: str):
     """进私信 → 点开那条分享卡片 → 网页会新开标签页显示笔记。成功返回新标签页，失败返回 None。"""
     info = _dm_shared_load().get(nid)
@@ -2213,29 +2294,56 @@ async def _open_note_from_dm(page, nid: str):
         return None
     try:
         async with _notif_page_lock:
-            await _enter_chat(page)
-            await asyncio.sleep(_random.uniform(0.8, 2))
-            if not await _dm_open_conversation(page, info["chat"]):
-                return None
-            await asyncio.sleep(_random.uniform(2, 4))
             key = info["title"][:12]
-            cards = page.locator('.xhs-im-bubble-card-note', has_text=key)
-            if not await cards.count():
+            # 12-14：刚 read_chat 完、页面还停在这个会话里（卡片就在页面上）：直接点，不再退出去重新进私信
+            _here = False
+            try:
+                _here = '/chat' in (page.url or '') and await page.locator('.xhs-im-bubble-card-note', has_text=key).count() > 0
+            except Exception:
+                _here = False
+            if _here:
+                print("[open] 已在这个私信会话里，直接找卡片", file=sys.stderr, flush=True)
+                await asyncio.sleep(_random.uniform(0.8, 2.0))
+            else:
+                await _enter_chat(page)
+                await asyncio.sleep(_random.uniform(0.8, 2))
+                if not await _dm_open_conversation(page, info["chat"]):
+                    return None
+                await asyncio.sleep(_random.uniform(2, 4))
+            card_found = await _dm_find_card(page, key)   # 不在屏幕里就往上翻着找
+            if card_found is None:
                 print(f"[open] 私信里没找到卡片「{key}」", file=sys.stderr, flush=True)
                 return None
-            el = await cards.last.element_handle()
-            await _wheel_into_view(el)
-            await asyncio.sleep(_random.uniform(0.6, 1.6))
-            async with page.context.expect_page(timeout=15000) as pinfo:
-                await _human_click(page, element=el)
-            newp = await pinfo.value
-            try:
-                await newp.wait_for_load_state("domcontentloaded", timeout=30000)
-            except Exception:
-                pass
-            if nid not in (newp.url or ""):
-                # 开错了 / 没加载出来：关掉新标签页，回到私信页（不然私信页留在后台 hidden，后续操作会卡死）
-                print(f"[open] 私信卡片打开的不是目标笔记：{(newp.url or '')[:80]}，关掉", file=sys.stderr, flush=True)
+            cards = page.locator('.xhs-im-bubble-card-note', has_text=key)
+            card = cards.last
+            for _try in range(2):   # 12-13：新标签页偶尔会被跳回首页，关掉再点一次
+                _t = card.locator('.xhs-im-bubble-card-note-title')
+                el = await (_t.first if await _t.count() else card).element_handle()   # 点标题文字（真人多点这里），不点封面图
+                await _wheel_into_view(el)
+                await asyncio.sleep(_random.uniform(0.6, 1.6))
+                async with page.context.expect_page(timeout=20000) as pinfo:
+                    await _human_click(page, element=el)
+                newp = await pinfo.value
+                try:
+                    await newp.wait_for_load_state("domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
+                # 正常流程：先开 App 分享链接（/explore/<id>?app_platform=…），页面自己再换成网页链接（?xsec_token=…）并显示笔记。
+                # 只看 URL 里有没有 id 不够（App 链接里也有）——要等到笔记内容真的出来；跳回首页（URL 没了 id）就算失败。
+                ok = False
+                for _ in range(30):
+                    await asyncio.sleep(0.5)
+                    if nid not in (newp.url or ""):
+                        break
+                    try:
+                        if await newp.query_selector('#detail-desc, #detail-title'):
+                            ok = True
+                            break
+                    except Exception:
+                        pass
+                if ok:
+                    return newp
+                print(f"[open] 私信卡片开出的页面没显示笔记（{(newp.url or '')[:60]}），关掉" + ("再点一次" if _try == 0 else ""), file=sys.stderr, flush=True)
                 try:
                     await newp.close()
                 except Exception:
@@ -2244,8 +2352,8 @@ async def _open_note_from_dm(page, nid: str):
                     await page.bring_to_front()
                 except Exception:
                     pass
-                return None
-            return newp
+                await asyncio.sleep(_random.uniform(1.5, 3.0))
+            return None
     except Exception as e:
         print(f"[open] 从私信点卡片失败：{e}", file=sys.stderr, flush=True)
         return None
@@ -2326,6 +2434,30 @@ async def _open_note(page, url: str) -> str:
                 await asyncio.sleep(_random.uniform(1.0, 2.2))
             idx = await page.evaluate("""(nid) => [...document.querySelectorAll('section.note-item')]
                 .findIndex(s => s.querySelector('a[href*="' + nid + '"]'))""", nid)
+            if (idx is None or idx < 0) and '/explore' not in cur:
+                # 12-14：不是列表页（通知页、主页里的提及等）：找页面上指向这篇笔记、看得见的链接，点它
+                _lk = page.locator(f'a[href*="{nid}"]')
+                try:
+                    for _i in range(min(await _lk.count(), 8)):
+                        _a = _lk.nth(_i)
+                        if await _a.is_visible():
+                            _eh = await _a.element_handle()
+                            await _wheel_into_view(_eh)
+                            await asyncio.sleep(_random.uniform(0.5, 1.4))
+                            _pages_before = set(page.context.pages)
+                            await _human_click(page, element=_eh)
+                            for _ in range(24):
+                                await asyncio.sleep(0.5)
+                                _new = [pg for pg in page.context.pages if pg not in _pages_before]
+                                if nid in (page.url or '') and await page.query_selector('#detail-desc, #detail-title'):
+                                    print(f"[open] {nid} 点页面上的链接打开", file=sys.stderr, flush=True)
+                                    return 'card'
+                                if _new and nid in (_new[0].url or ''):
+                                    await _new[0].close()   # 开成新标签页了：关掉，退回整页打开（主标签页要停在笔记上）
+                                    break
+                            break
+                except Exception as e:
+                    print(f"[open] 点页面链接失败：{e}", file=sys.stderr, flush=True)
             if idx is not None and idx >= 0:
                 sec = page.locator('section.note-item').nth(idx)
                 el = await sec.locator('a.cover').first.element_handle(timeout=3000) if await sec.locator('a.cover').count() else await sec.element_handle()
@@ -2342,6 +2474,11 @@ async def _open_note(page, url: str) -> str:
             print(f"[open] 点卡片失败：{e}，改用整页跳转", file=sys.stderr, flush=True)
     await page.goto(url, timeout=60000)
     print(f"[open] {nid or url[:60]} 整页跳转", file=sys.stderr, flush=True)
+    if nid:
+        await asyncio.sleep(_random.uniform(2.0, 3.5))
+        if nid not in (page.url or ""):
+            print(f"[open] {nid} 被重定向到 {(page.url or '')[:60]}，网页上打不开", file=sys.stderr, flush=True)
+            return 'missing'
     return 'goto'
 
 
@@ -2572,6 +2709,53 @@ def _ensure_window_shown():
     except Exception as e:
         print(f"[window] 检查窗口失败：{e}", file=sys.stderr, flush=True)
 
+# ── 接口异常旁听（12-13）：页面偶尔"加载完却一片空白"，怀疑是接口层被风控临时拦了（返回 461 / 错误码，单页应用拿不到数据就空白）。
+# 只旁听浏览器已经收到的响应，不发任何请求；MCP 连着 Chrome 时，手动打开的小红书标签页也会被记录。
+XHS_API_LOG = os.path.expanduser(os.environ.get("XHS_API_LOG", "~/xhs-api-anomaly.log"))
+
+
+async def _api_anomaly_on_response(resp):
+    try:
+        url = resp.url or ""
+        if "xiaohongshu.com" not in url or "/api/" not in url:
+            return
+        path = url.split("xiaohongshu.com", 1)[1].split("?", 1)[0]
+        st = resp.status
+        code, msg = None, ""
+        if st == 200 and "json" in (resp.headers.get("content-type") or ""):
+            try:
+                d = await resp.json()
+                if isinstance(d, dict) and (d.get("success") is False or d.get("code") not in (None, 0, 1000)):
+                    code, msg = d.get("code"), str(d.get("msg") or "")[:80]
+                else:
+                    return
+            except Exception:
+                return
+        elif st < 400:
+            return
+        line = f"{datetime.now():%m-%d %H:%M:%S} HTTP {st} code={code} {path} {msg}"
+        with open(XHS_API_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        print("[api] " + line, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _api_failed_on_request(req):
+    """请求根本没拿到回应（断网/超时/被拦/被取消）也记下来——"薯队长遇到了点小麻烦"这类提示可能就是它。"""
+    try:
+        url = req.url or ""
+        if "xiaohongshu.com" not in url and "xhscdn.com" not in url:
+            return
+        if "ERR_ABORTED" in str(req.failure) and req.resource_type in ("image", "media", "font"):
+            return   # 快速滑动/切页时浏览器主动取消没加载完的图片，正常现象
+        line = f"{datetime.now():%m-%d %H:%M:%S} 请求失败 {req.failure} {req.resource_type} {url.split('?', 1)[0][:120]}"
+        with open(XHS_API_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
 _webgl_restarted = False
 
 async def ensure_browser(_from_idle: bool = False, require_login: bool = True):
@@ -2636,6 +2820,8 @@ async def ensure_browser(_from_idle: bool = False, require_login: bool = True):
         # 风控守卫：之后新开的每个标签页都自动装上
         browser_context.on("page", _arm_page)
         browser_context.on("response", _watch_on_response)
+        browser_context.on("response", _api_anomaly_on_response)
+        browser_context.on("requestfailed", _api_failed_on_request)
 
         # 注入 attachShadow 拦截器，使 closed shadow root 也可被访问
         # （不再往任何页面注入脚本：发布按钮在 closed shadow 里，改由 _pierce_center 走调试协议穿透读取）
@@ -3404,6 +3590,16 @@ async def _search_via_ui(page, keywords: str) -> bool:
         if re.search(r'/explore/[0-9a-f]{24}', page.url or ''):   # 12-13：笔记弹层开着先 Esc，不然点搜索框会点到遮罩上
             await page.keyboard.press('Escape')
             await asyncio.sleep(_random.uniform(0.8, 1.8))
+        try:   # 12-14：已经停在同一个词的搜索结果页，不再重新输入
+            from urllib.parse import urlparse as _up, parse_qs as _pq
+            _u = _up(page.url or '')
+            if '/search_result' in _u.path and (_pq(_u.query).get('keyword') or [''])[0] == keywords \
+                    and await page.query_selector('section.note-item'):
+                print("[search] 已在同一个词的结果页，不重搜", file=sys.stderr, flush=True)
+                await asyncio.sleep(_random.uniform(0.8, 2.0))
+                return True
+        except Exception:
+            pass
         box = None
         for sel in ('#search-input', 'input.search-input', 'input[placeholder*="搜索"]'):
             el = await page.query_selector(sel)
@@ -3874,6 +4070,13 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
         # 访问帖子链接，保留完整参数
         _cap, _cap_stop = _start_img_capture(main_page, ttl=180.0)
         _how = await _open_note(main_page, processed_url)
+        if _how == 'missing':
+            try:
+                _cap_stop()
+            except Exception:
+                pass
+            return ("这篇笔记在网页版上打不开：打开后被重定向回首页。常见原因是刚发布还在审核、只在 App 里可见、"
+                    "或已删除/设为私密。过一阵再试，或请对方确认笔记状态。")
         if _how == 'dm':   # 私信卡片开在新标签页：抓图监听要挂到新页面上（12-13 审查 bug b）
             try:
                 _cap_stop()
@@ -3894,17 +4097,29 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
             _vi = await _get_video_info(main_page)
         except Exception:
             _vi = {}
+        _glance = _random.uniform(1.5, 3.5)   # 12-13：前台只"扫一眼"、拿内容，剩下的阅读放到返回之后在后台做
+        _watch = 0.0
         if (_vi or {}).get("type") == "video" and float(_vi.get("duration") or 0) > 0:
-            _rs = max(6.0, min(180.0, float(_vi["duration"]) * _random.uniform(0.4, 1.0)))
-            print(f"[read] 视频 {_vi['duration']}s，看 {_rs:.1f}s", file=sys.stderr, flush=True)
-            await _dwell(main_page, _rs, still=0.35)
+            _watch = max(6.0, min(180.0, float(_vi["duration"]) * _random.uniform(0.4, 1.0)))
             _read_rest = _random.uniform(3, 10)
+            print(f"[read] 视频 {_vi['duration']}s，看 {_watch:.1f}s（后台）", file=sys.stderr, flush=True)
         else:
             _rs = await _read_secs(main_page)
-            _first = _rs * _random.uniform(0.3, 0.5)
-            _read_rest = _rs - _first
-            print(f"[read] 阅读 {_rs:.1f}s（开头 {_first:.1f}s，其余边滚边看）", file=sys.stderr, flush=True)
-            await _dwell(main_page, _first)
+            _read_rest = max(0.0, _rs - _glance)
+            print(f"[read] 阅读 {_rs:.1f}s（先扫 {_glance:.1f}s 拿内容，其余返回后在后台边滚边看）", file=sys.stderr, flush=True)
+        await _dwell(main_page, _glance)
+        _tail_page = main_page
+        _tail_kicked = [False]
+
+        def _kick_tail():
+            if not _tail_kicked[0]:
+                _tail_kicked[0] = True
+                _start_tail(_tail_read)
+
+        async def _tail_read():
+            if _watch:
+                await _dwell(_tail_page, _watch, still=0.35)
+            await _wheel_to_bottom(_tail_page, 6, read_budget=_read_rest)
         
         # 检查是否加载了错误页面
         if not main_page:  # 添加空检查
@@ -3940,11 +4155,7 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
         if not main_page:  # 添加空检查
             return "浏览器初始化失败，请重试"
             
-        await _wheel_to_bottom(main_page, 6, read_budget=_read_rest)   # 真滚轮往下看（内容/评论随之懒加载），阅读时间分摊在每一步
-        await _rand_sleep(_random.uniform(1, 2.5))
-        if not await main_page.query_selector('.note-scroller'):   # 12-13：笔记里真人几乎不往回滚（实录 0%）
-            await _wheel_to_top(main_page, 8)
-        await _rand_sleep(3)  # 等待滚动完成和内容加载
+        await asyncio.sleep(_random.uniform(0.5, 1.2))   # 往下滑/阅读停留挪到返回之后（_tail_read）
         
         # 打印页面结构片段用于分析
         try:
@@ -4436,6 +4647,8 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
             _is_video = (_vinfo.get("type") == "video")
         except Exception as e:
             print(f"读取笔记类型出错: {e}")
+        if _is_video:
+            _kick_tail()   # 视频：一边在后台"看"，一边做视频分析；分析完就返回
         if _is_video and include_images:
             try:
                 _vtext, _vframes = await _process_video_note(main_page, _vinfo, post_content.get('标题', ''), include_frames=include_video_frames)
@@ -4473,6 +4686,8 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
                     img_dir = tempfile.mkdtemp(prefix="xhs_imgs_")
                     _cap_stop()
                     saved = [x for x in await _browser_download_images(img_urls, img_dir, "img", _cap) if os.path.exists(x)]
+                    if not _is_video:
+                        _kick_tail()   # 图已经拿到，后台开始接着读；图片分析在线程里同时进行
 
                     if saved:
                         if len(saved) <= 4:
@@ -4482,7 +4697,8 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
                                 result += f"  {p}\n"
                         else:
                             result += f"\n\n📷 配图共 {len(saved)} 张（超过4张，已用 Gemini 分析）：\n"
-                            analysis = _analyze_images_with_gemini(saved, post_content['标题'])
+                            # 12-13：同步调用会卡住整个事件循环（后台阅读、其他任务都停），放到线程里
+                            analysis = await asyncio.get_running_loop().run_in_executor(None, _analyze_images_with_gemini, saved, post_content['标题'])
                             result += analysis
             except Exception as e:
                 result += f"\n\n（图片处理出错：{e}）"
@@ -4495,6 +4711,8 @@ async def get_note_content(note: str, include_images: bool = True, include_comme
         except Exception:
             pass
 
+        if not _is_video:
+            _kick_tail()   # 图文：内容拿到了，剩下的阅读在后台做
         if _attach_paths:
             _imgs = _image_blocks(_attach_paths)
             if _imgs:
@@ -7329,9 +7547,21 @@ def _dm_time(ms) -> str:
         return ''
 
 
+_LAST_CHATS = {"t": 0.0, "chats": [], "my_id": ""}
+
+
 async def _enter_chat(page):
     """停在站内普通页面 → 点侧栏"消息"进私信页，同时收集会话列表接口的响应。
-    返回 (chats, my_id)：chats 是会话 dict 列表。必须在 _notif_page_lock 里调用。"""
+    返回 (chats, my_id)：chats 是会话 dict 列表。必须在 _notif_page_lock 里调用。
+    12-14：已经在私信页、会话列表也在、10 分钟内拿过会话列表 → 不退出去重进，直接用上次的列表。"""
+    try:
+        if '/chat' in (page.url or '') and _LAST_CHATS["chats"] and _time.time() - _LAST_CHATS["t"] < 600 \
+                and await page.query_selector('.xhs-im-conv-item'):
+            print("[nav] 已在私信页，不重进", file=sys.stderr, flush=True)
+            await asyncio.sleep(_random.uniform(0.6, 1.5))
+            return list(_LAST_CHATS["chats"]), _LAST_CHATS["my_id"]
+    except Exception:
+        pass
     chats, seen = [], set()
     my_id = ''
 
@@ -7375,6 +7605,7 @@ async def _enter_chat(page):
         page.remove_listener('response', on_resp)
     if chats:
         my_id = chats[0].get('user_id', '')
+        _LAST_CHATS.update(t=_time.time(), chats=list(chats), my_id=my_id)
     return chats, my_id
 
 
@@ -7492,10 +7723,22 @@ async def read_chat(user: str, limit: int = 20) -> str:
                 return "浏览器初始化失败，请重试"  # 主标签页不在
             page = main_page
             try:
+                # 12-14：要读的正是当前已打开的会话——再点一次不会重新加载聊天记录，只能退出去重进
+                if user and '/chat' in (page.url or '') and user in (page.url or ''):
+                    _LAST_CHATS["t"] = 0.0
+                    await _go_home(page)
                 chats, my_id = await _enter_chat(page)
                 chat, err = _dm_pick(chats, user)
                 if err:
                     return err
+                if chat.get('chat_user_id') and chat['chat_user_id'] in (page.url or ''):
+                    # 用昵称点名、而这个会话正开着：同上，退出去重进才会重新加载聊天记录
+                    _LAST_CHATS["t"] = 0.0
+                    await _go_home(page)
+                    chats, my_id = await _enter_chat(page)
+                    chat, err = _dm_pick(chats, user)
+                    if err:
+                        return err
                 info = chat.get('info') or {}
                 name = info.get('user_name') or info.get('nickname') or ''
                 global _DM_CURRENT_CHAT
@@ -7524,7 +7767,10 @@ async def read_chat(user: str, limit: int = 20) -> str:
                 await asyncio.sleep(_random.uniform(2, 3.5))  # 多等一会，把页面补发的几次 history 请求都收齐
                 await _dwell(page, _random.uniform(3, 10))    # 12-13（审查第 16 条）：看一会儿聊天内容再走，不要一打开就离开
             finally:
-                await _watch_leave_notifications(page)
+                # 12-14：读完停在私信里（接着要点对方分享的帖子就直接点，不用退出去再进来）。
+                # 只有看门狗开着时才回首页——它要常驻标签页停在普通页面。
+                if XHS_WATCH_ON:
+                    await _watch_leave_notifications(page)
     except _RiskBlocked:
         raise
     except Exception as e:
